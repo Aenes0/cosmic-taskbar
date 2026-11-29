@@ -10,12 +10,17 @@ use std::time::{Duration, Instant};
 use cosmic::{
     Element,
     iced::{
-        self, Alignment, Background, Color, Length,
+        self, Alignment, Background, Color, Event, Length, Rectangle, Size, Vector,
+        advanced::{
+            Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, overlay, renderer,
+            widget::{Operation, Tree, tree},
+        },
         core::text::{Ellipsize, EllipsizeHeightLimit},
         platform_specific::{
             runtime::wayland::layer_surface::IcedMargin,
             shell::commands::layer_surface::Anchor,
         },
+        window,
     },
     theme,
     widget::{self, button},
@@ -31,6 +36,175 @@ use crate::central::{tiles::icon, widgets::{card, readable}};
 pub const MAX_TOASTS: usize = 4;
 /// Logical width of each toast card.
 pub const TOAST_WIDTH: f32 = 368.0;
+const TOAST_SLIDE_MS: u64 = 170;
+
+/// Computes the Fluent quartic ease-out translation offset for an entering toast.
+pub fn slide_offset(elapsed_s: f32, duration_s: f32, position: NotifPosition) -> Vector {
+    if duration_s <= 0.0 || elapsed_s >= duration_s {
+        return Vector::ZERO;
+    }
+    let p = (elapsed_s.max(0.0) / duration_s).min(1.0);
+    let eased = 1.0 - (1.0 - p).powi(4);
+    let rest = 1.0 - eased;
+    match position {
+        NotifPosition::TopRight | NotifPosition::BottomRight => Vector::new(24.0 * rest, 0.0),
+        NotifPosition::BottomLeft => Vector::new(-24.0 * rest, 0.0),
+        NotifPosition::TopCenter => Vector::new(0.0, -16.0 * rest),
+    }
+}
+
+struct SlideIn<'a, M> {
+    shown_at: Instant,
+    position: NotifPosition,
+    content: Element<'a, M>,
+}
+
+impl<'a, M> SlideIn<'a, M> {
+    fn new(shown_at: Instant, position: NotifPosition, content: Element<'a, M>) -> Self {
+        Self { shown_at, position, content }
+    }
+
+    fn offset(&self) -> Vector {
+        let dur = crate::shared::tokens::scaled_duration(TOAST_SLIDE_MS);
+        slide_offset(self.shown_at.elapsed().as_secs_f32(), dur.as_secs_f32(), self.position)
+    }
+
+    fn animating(&self) -> bool {
+        let dur = crate::shared::tokens::scaled_duration(TOAST_SLIDE_MS);
+        !dur.is_zero() && self.shown_at.elapsed() < dur
+    }
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SlideIn<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        self.content.as_widget_mut().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &cosmic::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if let Event::Window(window::Event::RedrawRequested(_)) = event
+            && self.animating()
+        {
+            shell.request_redraw();
+        }
+        self.content.as_widget_mut().update(
+            tree,
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let offset = self.offset();
+        if offset == Vector::ZERO {
+            self.content
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        } else {
+            renderer.with_translation(offset, |renderer| {
+                self.content
+                    .as_widget()
+                    .draw(tree, renderer, theme, style, layout, cursor, viewport);
+            });
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
+impl<'a, M: 'a> From<SlideIn<'a, M>> for Element<'a, M> {
+    fn from(slide: SlideIn<'a, M>) -> Self {
+        Self::new(slide)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Toast {
@@ -203,7 +377,10 @@ pub fn view<'a, M: Clone + 'static>(
     };
     let cards: Vec<Element<'a, M>> = toasts
         .iter()
-        .map(|toast| render_one(&toast.notification, cfg, on_dismiss, on_invoke, on_copy_otp))
+        .map(|toast| {
+            let card = render_one(&toast.notification, cfg, on_dismiss, on_invoke, on_copy_otp);
+            SlideIn::new(toast.shown_at, cfg.position, card).into()
+        })
         .collect();
     let stack = widget::column::with_children(cards)
         .spacing(gap)
@@ -552,5 +729,18 @@ mod tests {
         assert!(bottom_anchor.contains(Anchor::BOTTOM));
         assert!(bottom_anchor.contains(Anchor::RIGHT));
         assert!(bottom_margin.bottom >= 48);
+    }
+
+    #[test]
+    fn slide_offset_eases_quartically_and_stops_at_end() {
+        let start = slide_offset(0.0, 0.17, NotifPosition::BottomRight);
+        assert!((start.x - 24.0).abs() < 0.001 && start.y == 0.0);
+        let mid = slide_offset(0.085, 0.17, NotifPosition::BottomRight);
+        // Quartic ease-out at t=0.5 has eased = 1 - 0.5^4 = 0.9375, rest = 0.0625 => 1.5 px
+        assert!((mid.x - 1.5).abs() < 0.01, "mid={mid:?}");
+        assert_eq!(slide_offset(0.17, 0.17, NotifPosition::BottomRight), Vector::ZERO);
+        assert_eq!(slide_offset(0.05, 0.0, NotifPosition::BottomRight), Vector::ZERO);
+        assert!(slide_offset(0.0, 0.17, NotifPosition::BottomLeft).x < 0.0);
+        assert!(slide_offset(0.0, 0.17, NotifPosition::TopCenter).y < 0.0);
     }
 }

@@ -2,6 +2,8 @@
 Description=Central: histórico de notificações
 After=graphical-session.target
 PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=dbus
@@ -9,6 +11,10 @@ BusName=io.github.Aenes0.CosmicCentral.Notifications
 ExecStart=@bindir@/cosmic-taskbar central --notifications
 Restart=on-failure
 RestartSec=2
+MemoryHigh=128M
+MemoryMax=256M
+TasksMax=32
+OOMScoreAdjust=500
 
 [Install]
 WantedBy=graphical-session.target

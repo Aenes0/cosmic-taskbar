@@ -313,20 +313,38 @@ pub(crate) fn wayland_handler(
                 .map(|fd| unsafe { UnixStream::from_raw_fd(fd) })
         });
 
-    let conn = if let Some(socket) = socket {
-        Connection::from_socket(socket).unwrap()
-    } else {
-        Connection::connect_to_env().unwrap()
+    let conn = match socket {
+        Some(socket) => match Connection::from_socket(socket) {
+            Ok(conn) => conn,
+            Err(err) => {
+                tracing::error!(?err, "Failed to connect to privileged Wayland socket");
+                return;
+            }
+        },
+        None => match Connection::connect_to_env() {
+            Ok(conn) => conn,
+            Err(err) => {
+                tracing::error!(?err, "Failed to connect to Wayland display");
+                return;
+            }
+        },
     };
-    let (globals, event_queue) = registry_queue_init(&conn).unwrap();
+    let Ok((globals, event_queue)) = registry_queue_init(&conn) else {
+        tracing::error!("Failed to initialize Wayland registry queue");
+        return;
+    };
 
-    let mut event_loop = calloop::EventLoop::<AppData>::try_new().unwrap();
+    let Ok(mut event_loop) = calloop::EventLoop::<AppData>::try_new() else {
+        tracing::error!("Failed to create Wayland calloop event loop");
+        return;
+    };
     let qh = event_queue.handle();
     let wayland_source = WaylandSource::new(conn.clone(), event_queue);
     let handle = event_loop.handle();
-    wayland_source
-        .insert(handle.clone())
-        .expect("Failed to insert wayland source.");
+    if let Err(err) = wayland_source.insert(handle.clone()) {
+        tracing::error!(?err, "Failed to insert wayland source");
+        return;
+    }
 
     if handle
         .insert_source(rx, |event, (), state| match event {
@@ -426,7 +444,10 @@ pub(crate) fn wayland_handler(
         if app_data.exit {
             break;
         }
-        event_loop.dispatch(None, &mut app_data).unwrap();
+        if let Err(err) = event_loop.dispatch(None, &mut app_data) {
+            tracing::error!(?err, "Wayland event loop dispatch failed");
+            break;
+        }
     }
 }
 

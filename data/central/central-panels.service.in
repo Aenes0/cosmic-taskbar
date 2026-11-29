@@ -2,6 +2,8 @@
 Description=Central: painéis do Central e do monitor do sistema
 After=graphical-session.target
 PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 # Ready once on the bus; alive while its UI's loop beats (sd_notify from
@@ -14,11 +16,12 @@ WatchdogSec=20
 Restart=on-failure
 RestartSec=2
 # Never ahead of the compositor, the bar or the cursor.
-Nice=10
-CPUWeight=20
+Nice=2
+CPUWeight=60
 IOWeight=20
-MemoryHigh=200M
-MemoryMax=400M
+MemoryHigh=320M
+MemoryMax=512M
+MemorySwapMax=0
 TasksMax=64
 OOMScoreAdjust=500
 

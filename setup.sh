@@ -53,7 +53,7 @@ if [ "$undo_mode" -eq 1 ]; then
     for f in "$panel/plugins_center" "$panel/plugins_wings"; do
         [ -f "$f" ] && sed -i -e "s|\"$ours\"|\"$theirs\"|" -e "s|\"$workspaces\"|\"$their_workspaces\"|" "$f"
     done
-    [ -f "$panel/keyboard_interactivity" ] && echo OnDemand > "$panel/keyboard_interactivity"
+    [ -f "$panel/keyboard_interactivity" ] && printf 'OnDemand\n' | _win11_write_if_changed "$panel/keyboard_interactivity" || true
     pkill -f "$menu_service" || true
     echo "COSMIC's app tray, launcher, app library and workspaces' button are back."
     exit 0
@@ -62,7 +62,7 @@ fi
 # The compositor reads these and replaces COSMIC's own, key by key.
 mkdir -p "$(dirname "$actions")"
 [ -f "$actions" ] && [ ! -f "$actions.bak" ] && ! grep -q "cosmic-taskbar\|cosmic-ext-applet" "$actions" && cp "$actions" "$actions.bak"
-cat > "$actions" <<EOT
+_win11_write_if_changed "$actions" <<EOT || true
 {
     Launcher: "$bin --menu",
     AppLibrary: "$bin --menu",
@@ -138,7 +138,7 @@ fi
 # them from the window in use. Its popups still get them (by their grab),
 # and the Start menu and the Central's panels are surfaces of their own.
 if [ -d "$panel" ] && [ "$(cat "$panel/keyboard_interactivity" 2>/dev/null)" != None ]; then
-    echo None > "$panel/keyboard_interactivity"
+    printf 'None\n' | _win11_write_if_changed "$panel/keyboard_interactivity" || true
 fi
 
 win11_equilibrium_apply

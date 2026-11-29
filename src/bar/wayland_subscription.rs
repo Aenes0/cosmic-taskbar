@@ -74,22 +74,22 @@ async fn start_listening(
     match state {
         State::Waiting => {
             let mut guard = WAYLAND_RX.lock().await;
-            let rx = {
-                if guard.is_none() {
-                    let (calloop_tx, calloop_rx) = calloop::channel::channel();
-                    let (toplevel_tx, toplevel_rx) = unbounded();
-                    let _ = std::thread::spawn(move || {
-                        wayland_handler(toplevel_tx, calloop_rx);
-                    });
-                    *guard = Some(toplevel_rx);
-                    _ = output.send(WaylandUpdate::Init(calloop_tx)).await;
-                }
-                guard.as_mut().unwrap()
+            let rx = if let Some(rx) = guard.as_mut() {
+                rx
+            } else {
+                let (calloop_tx, calloop_rx) = calloop::channel::channel();
+                let (toplevel_tx, toplevel_rx) = unbounded();
+                let _ = std::thread::spawn(move || {
+                    wayland_handler(toplevel_tx, calloop_rx);
+                });
+                _ = output.send(WaylandUpdate::Init(calloop_tx)).await;
+                guard.insert(toplevel_rx)
             };
             if let Some(u) = rx.next().await {
                 _ = output.send(u).await;
                 State::Waiting
             } else {
+                *guard = None;
                 _ = output.send(WaylandUpdate::Finished).await;
                 tracing::error!("Wayland handler thread died");
                 State::Finished

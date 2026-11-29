@@ -57,9 +57,13 @@ EOF
 )
 EOF
     if [ -f "$_comp/xkb_config" ]; then
-        sed -i -e 's/repeat_delay: [0-9]\+/repeat_delay: 280/' \
-               -e 's/repeat_rate: [0-9]\+/repeat_rate: 38/' "$_comp/xkb_config"
+        _xkb_tmp="$_comp/xkb_config.win11src.$$"
+        sed -e 's/repeat_delay: [0-9]\+/repeat_delay: 280/' \
+            -e 's/repeat_rate: [0-9]\+/repeat_rate: 38/' "$_comp/xkb_config" > "$_xkb_tmp"
+        _win11_write_if_changed "$_comp/xkb_config" < "$_xkb_tmp" || true
+        rm -f "$_xkb_tmp"
     fi
+    rm -f "$_cosmic/com.system76.CosmicSettings.Shortcuts/v1"/.custom.tmp.* 2>/dev/null || true
 
     # 2. Lei de Fitts na barra principal
     _panel="$_cosmic/com.system76.CosmicPanel.Panel/v1"
@@ -253,4 +257,11 @@ underline_shortcut=1
 wheel_scroll_lines=3
 EOF
     done
+
+    # 8. Alinhar QT_QPA_PLATFORMTHEME na sessão com qt6ct quando disponível
+    if command -v qt6ct >/dev/null 2>&1; then
+        _win11_write_if_changed "$_cfg_root/environment.d/60-cosmic-win11-qt.conf" << 'EOF' || true
+QT_QPA_PLATFORMTHEME=qt6ct
+EOF
+    fi
 }

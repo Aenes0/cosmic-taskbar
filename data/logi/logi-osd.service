@@ -3,12 +3,18 @@ Description=OSD de Dispositivos (logi-osd): avisos na tela para entrada, saída 
 PartOf=graphical-session.target
 After=graphical-session.target
 ConditionEnvironment=WAYLAND_DISPLAY
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 ExecStart=@bindir@/cosmic-taskbar logi
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
+MemoryHigh=96M
+MemoryMax=192M
+TasksMax=32
+OOMScoreAdjust=500
 
 [Install]
 WantedBy=graphical-session.target

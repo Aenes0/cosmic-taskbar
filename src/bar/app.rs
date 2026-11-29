@@ -176,8 +176,9 @@ impl DockItem {
         badge: &Badge,
         window_id: window::Id,
         filter: Option<&dyn Fn(&ToplevelInfo) -> bool>,
-        // How much the icon has grown and how high it hops, in px.
+        // How much the icon has grown, how high it hops, and the animated pill length, in px.
         zoom: (f32, f32),
+        animated_bar_length: f32,
     ) -> Element<'_, Message> {
         let Self {
             toplevels,
@@ -280,11 +281,7 @@ impl DockItem {
 
         // The line under a running app: always there, so the icons don't
         // move; long and in the accent color under the app in front.
-        let bar_length = match (toplevel_count, is_focused) {
-            (0, _) => 0.0,
-            (_, true) => app_icon.bar_long,
-            (_, false) => app_icon.bar_short,
-        };
+        let bar_length = animated_bar_length;
         let (bar_w, bar_h) = if applet.is_horizontal() {
             (bar_length, app_icon.bar_thickness)
         } else {
@@ -295,7 +292,7 @@ impl DockItem {
             .width(Length::Fixed(bar_w))
             .height(Length::Fixed(bar_h))
             .class(theme::Container::custom(move |theme| container::Style {
-                background: (bar_length > 0.0).then(|| {
+                background: (bar_length > 0.5).then(|| {
                     Background::Color(if is_focused {
                         theme.cosmic().accent_color().into()
                     } else {
@@ -1214,6 +1211,13 @@ impl Taskbar {
             .filter(|(info, _)| filter(info))
             .any(|y| focused_item.contains(&y.0.foreign_toplevel));
         let has_windows = dock_item.toplevels.iter().any(|(info, _)| filter(info));
+        let app_icon = AppletIconData::new(&self.core.applet);
+        let target_bar_length = match (has_windows, is_focused) {
+            (false, _) => 0.0,
+            (true, true) => app_icon.bar_long,
+            (true, false) => app_icon.bar_short,
+        };
+        let pill_length = self.fx.pill_of(dock_item.id, target_bar_length);
         let badge = self.badges.get(dock_item.desktop_info.id());
         let button = dock_item.as_icon(
             &self.core.applet,
@@ -1242,6 +1246,7 @@ impl Taskbar {
                     self.fx.rise_of(dock_item.id, icon_px, cell_px, has_windows),
                 )
             },
+            pill_length,
         );
         if has_windows || !interaction_enabled {
             return button;
@@ -1399,7 +1404,9 @@ impl cosmic::Application for Taskbar {
                 }
             })
             .collect();
-        let main_window = self.core.main_window_id().unwrap();
+        let Some(main_window) = self.core.main_window_id() else {
+            return container(horizontal_space()).into();
+        };
         let interaction_enabled = !self.menu_open();
         let mut favorites: Vec<_> = favorites[favorite_to_remove..]
             .iter()
@@ -2100,6 +2107,35 @@ impl cosmic::Application for Taskbar {
 }
 
 impl Taskbar {
+    fn sync_pill_targets(&mut self) {
+        let focused_item = self.currently_active_toplevel();
+        let app_icon = AppletIconData::new(&self.core.applet);
+        let targets: Vec<(u32, f32)> = self
+            .pinned_list
+            .iter()
+            .chain(self.active_list.iter())
+            .map(|item| {
+                let mut has_windows = false;
+                let mut is_focused = false;
+                for (info, _) in &item.toplevels {
+                    if self.is_on_current_monitor_and_workspace(info) {
+                        has_windows = true;
+                        if focused_item.contains(&info.foreign_toplevel) {
+                            is_focused = true;
+                        }
+                    }
+                }
+                let len = match (has_windows, is_focused) {
+                    (false, _) => 0.0,
+                    (true, true) => app_icon.bar_long,
+                    (true, false) => app_icon.bar_short,
+                };
+                (item.id, len)
+            })
+            .collect();
+        self.fx.sync_pills(&targets);
+    }
+
     pub(crate) fn update_main(&mut self, message: Message) -> app::Task<Message> {
         match message {
             Message::Popup(id, parent_window_id) => {
@@ -2164,6 +2200,7 @@ impl Taskbar {
                 }
             }
             Message::FxTick => {
+                self.sync_pill_targets();
                 let items: Vec<(u32, f32)> = self
                     .rectangles
                     .iter()
@@ -2250,10 +2287,10 @@ impl Taskbar {
                 tracing::trace!("DIAG menu PinApp id={id}");
                 if let Some(i) = self.active_list.iter().position(|t| t.id == id) {
                     let entry = self.active_list.remove(i);
-                    self.config.add_pinned(
-                        entry.original_app_id.clone(),
-                        &Config::new(LIST_ID, AppListConfig::VERSION).unwrap(),
-                    );
+                    match Config::new(LIST_ID, AppListConfig::VERSION) {
+                        Ok(cfg) => self.config.add_pinned(entry.original_app_id.clone(), &cfg),
+                        Err(err) => tracing::warn!(?err, "failed to open AppList config for PinApp"),
+                    }
                     self.pinned_list.push(entry);
                 }
                 if let Some(Popup { id: popup_id, .. }) = self.popup.take() {
@@ -2265,10 +2302,10 @@ impl Taskbar {
                 if let Some(i) = self.pinned_list.iter().position(|t| t.id == id) {
                     let entry = self.pinned_list.remove(i);
 
-                    self.config.remove_pinned(
-                        &entry.original_app_id,
-                        &Config::new(LIST_ID, AppListConfig::VERSION).unwrap(),
-                    );
+                    match Config::new(LIST_ID, AppListConfig::VERSION) {
+                        Ok(cfg) => self.config.remove_pinned(&entry.original_app_id, &cfg),
+                        Err(err) => tracing::warn!(?err, "failed to open AppList config for UnpinApp"),
+                    }
 
                     self.rectangles.remove(&entry.id.into());
                     if !entry.toplevels.is_empty() {
@@ -2405,7 +2442,9 @@ impl Taskbar {
                     ..DndOffer::default()
                 });
                 if let Some(dnd_source) = self.dnd_source.as_ref() {
-                    self.dnd_offer.as_mut().unwrap().dock_item = Some(dnd_source.1.clone());
+                    if let Some(offer) = self.dnd_offer.as_mut() {
+                        offer.dock_item = Some(dnd_source.1.clone());
+                    }
                 } else {
                     // TODO dnd
                     return peek_dnd::<DndPathBuf>()
@@ -2488,10 +2527,10 @@ impl Taskbar {
                     {
                         let t = if is_pinned {
                             let t = self.pinned_list.remove(pos);
-                            self.config.remove_pinned(
-                                &t.original_app_id,
-                                &Config::new(LIST_ID, AppListConfig::VERSION).unwrap(),
-                            );
+                            match Config::new(LIST_ID, AppListConfig::VERSION) {
+                                Ok(cfg) => self.config.remove_pinned(&t.original_app_id, &cfg),
+                                Err(err) => tracing::warn!(?err, "failed to open AppList config for DndDrop remove"),
+                            }
                             t
                         } else {
                             self.active_list.remove(pos)
@@ -2503,13 +2542,16 @@ impl Taskbar {
                     if dock_item.desktop_info.exec().is_some() {
                         self.pinned_list
                             .insert(index.min(self.pinned_list.len()), dock_item);
-                        self.config.update_pinned(
-                            self.pinned_list
-                                .iter()
-                                .map(|dock_item| dock_item.original_app_id.clone())
-                                .collect(),
-                            &Config::new(LIST_ID, AppListConfig::VERSION).unwrap(),
-                        );
+                        match Config::new(LIST_ID, AppListConfig::VERSION) {
+                            Ok(cfg) => self.config.update_pinned(
+                                self.pinned_list
+                                    .iter()
+                                    .map(|dock_item| dock_item.original_app_id.clone())
+                                    .collect(),
+                                &cfg,
+                            ),
+                            Err(err) => tracing::warn!(?err, "failed to open AppList config for DndDrop update"),
+                        }
                     }
                 }
             }
@@ -2588,6 +2630,7 @@ impl Taskbar {
                                     desktop_info: new_desktop_info,
                                 });
                             }
+                            self.sync_pill_targets();
                         }
                         ToplevelUpdate::Remove(handle) => {
                             self.capturing.retain(|h| h != &handle);
@@ -2612,9 +2655,11 @@ impl Taskbar {
                                 if popup.dock_item.toplevels.is_empty() {
                                     let id = popup.id;
                                     self.popup = None;
+                                    self.sync_pill_targets();
                                     return destroy_popup(id);
                                 }
                             }
+                            self.sync_pill_targets();
                         }
                         ToplevelUpdate::Update(info) => {
                             // TODO probably want to make sure it is removed
@@ -2703,10 +2748,14 @@ impl Taskbar {
                                     });
                                 }
                             }
+                            self.sync_pill_targets();
                             return closing;
                         }
                     },
-                    WaylandUpdate::Workspace(workspaces) => self.active_workspaces = workspaces,
+                    WaylandUpdate::Workspace(workspaces) => {
+                        self.active_workspaces = workspaces;
+                        self.sync_pill_targets();
+                    }
                     WaylandUpdate::Output(event) => match event {
                         OutputUpdate::Add(output, info) => {
                             self.output_list.insert(output, info);
@@ -2872,12 +2921,15 @@ impl Taskbar {
                         return Task::none();
                     };
 
+                    let Some(main_window) = self.core.main_window_id() else {
+                        return Task::none();
+                    };
                     let popup_task =
                         cosmic::surface::surface_task(cosmic::surface::action::app_popup(
                             |_| Default::default(),
                             move |app: &mut Self| {
                                 let mut popup_settings = app.core.applet.get_popup_settings(
-                                    app.core.main_window_id().unwrap(),
+                                    main_window,
                                     new_id,
                                     None,
                                     None,
@@ -2942,12 +2994,15 @@ impl Taskbar {
                         return Task::none();
                     };
 
+                    let Some(main_window) = self.core.main_window_id() else {
+                        return Task::none();
+                    };
                     let popup_task =
                         cosmic::surface::surface_task(cosmic::surface::action::app_popup(
                             |_| Default::default(),
                             move |app: &mut Self| {
                                 let mut popup_settings = app.core.applet.get_popup_settings(
-                                    app.core.main_window_id().unwrap(),
+                                    main_window,
                                     new_id,
                                     None,
                                     None,
@@ -2992,13 +3047,22 @@ impl Taskbar {
                 }
                 return Task::batch(cmds);
             }
-            Message::Pressed(_id, button) => {
+            Message::Pressed(id, button) => {
                 if button == Some(cosmic::iced::core::mouse::Button::Right) {
                     self.hover_gen += 1;
                     self.hover = None;
+                    self.fx.set_pressed(None);
+                } else if button == Some(cosmic::iced::core::mouse::Button::Left)
+                    && let Some((item_id, win_id)) = self.hover
+                    && win_id == id
+                {
+                    self.fx.set_pressed(Some(item_id));
                 }
             }
             Message::Released(id, button) => {
+                if button == cosmic::iced::core::mouse::Button::Left {
+                    self.fx.set_pressed(None);
+                }
                 tracing::trace!("[{}] DIAG Released window={id:?} button={button:?} menu_open={} popup={:?}", self.core.applet.output_name, self.menu_open(), self.popup.as_ref().map(|p| p.id));
             }
             Message::Surface(surface::Action::DestroyPopup(id)) => {
