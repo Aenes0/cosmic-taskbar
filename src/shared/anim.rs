@@ -6,7 +6,7 @@
 use std::sync::OnceLock;
 
 /// Longest slice a spring integrates in one go; longer frames are split.
-const SPRING_SUBSTEP_S: f32 = 1.0 / 120.0;
+const SPRING_SUBSTEP_S: f32 = 1.0 / 240.0;
 /// A frame longer than this (a stalled bar) is treated as this long.
 const SPRING_MAX_FRAME_S: f32 = 0.1;
 

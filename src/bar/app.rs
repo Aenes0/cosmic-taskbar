@@ -614,10 +614,10 @@ const ACTIVATE_GRACE: Duration = Duration::from_secs(8);
 /// One frame of the preview's animations: 30 Hz keeps the software redraw cheap, and
 /// every frame is a full software redraw of the popup.
 /// One frame of the icons' zoom and hop: 60 Hz, on a bar a few dozen px tall.
-const FX_FRAME: Duration = Duration::from_millis(16);
-const PREVIEW_FRAME: Duration = Duration::from_millis(33);
+const FX_FRAME: Duration = Duration::from_millis(8);
+const PREVIEW_FRAME: Duration = Duration::from_millis(8);
 /// How long the pointer rests on an app before its previews open.
-const HOVER_OPEN: Duration = Duration::from_millis(250);
+const HOVER_OPEN: Duration = Duration::from_millis(280);
 const HOVER_CLOSE: Duration = Duration::from_millis(300);
 /// How often the previews' pictures are taken again while they show.
 const PREVIEW_REFRESH: Duration = Duration::from_millis(1000);
@@ -2197,7 +2197,7 @@ impl Taskbar {
                 let now = std::time::Instant::now();
                 let dt = self.menu_fade_last.map_or(0.0, |t| (now - t).as_secs_f32());
                 self.menu_fade_last = Some(now);
-                self.menu_fade.step(1.0, dt, 260.0, 26.0);
+                self.menu_fade.step(1.0, dt, 720.0, 54.0);
                 if self.menu_fade.settled_loose(1.0) {
                     self.menu_fade = crate::bar::anim::Spring::new(1.0);
                 }
@@ -2207,12 +2207,12 @@ impl Taskbar {
                 let dt = self.preview_fade_last.map_or(0.0, |t| (now - t).as_secs_f32());
                 self.preview_fade_last = Some(now);
                 if self.preview_closing {
-                    self.preview_fade.step(0.0, dt, 520.0, 46.0);
+                    self.preview_fade.step(0.0, dt, 1200.0, 70.0);
                     if self.preview_fade.pos < 0.03 {
                         return self.close_preview();
                     }
                 } else {
-                    self.preview_fade.step(1.0, dt, 260.0, 26.0);
+                    self.preview_fade.step(1.0, dt, 720.0, 54.0);
                     if self.preview_fade.settled_loose(1.0) {
                         self.preview_fade = crate::bar::anim::Spring::new(1.0);
                     }
@@ -2221,7 +2221,7 @@ impl Taskbar {
                     let target = self.lift_target(&handle);
                     match self.preview_lift.iter_mut().find(|(h, _)| *h == handle) {
                         Some((_, spring)) => {
-                            spring.step(target, dt, 380.0, 24.0);
+                            spring.step(target, dt, 680.0, 52.0);
                             if spring.settled_loose(target) {
                                 *spring = crate::bar::anim::Spring { pos: target, vel: 0.0 };
                             }

@@ -111,8 +111,8 @@ impl ShowDesktop {
                 ..Default::default()
             }));
         widget::button::custom(widget::container(line).center(Length::Fill))
-            .width(if horizontal { Length::Fixed(10.0) } else { Length::Fixed(size) })
-            .height(if horizontal { Length::Fixed(size) } else { Length::Fixed(10.0) })
+            .width(if horizontal { Length::Fixed(12.0) } else { Length::Fixed(size) })
+            .height(if horizontal { Length::Fixed(size) } else { Length::Fixed(12.0) })
             .padding(0)
             .class(theme::Button::AppletIcon)
             .on_press(Message::None)

@@ -30,8 +30,10 @@ PRINT_PKGS="grim slurp wl-clipboard satty libnotify python-gobject gtk4 gtk4-lay
 WALLPAPER_PKGS="python python-pillow libvips"
 # Shell + acentos/cedilha
 SHELL_PKGS="fish fcitx5"
+# Equilíbrio visual Windows 11 (tipografia Inter + tema GTK + Qt6)
+LOOK_PKGS="inter-font adw-gtk-theme qt6ct"
 
-PKGS="$BUILD_PKGS $CENTRAL_PKGS $PRINT_PKGS $WALLPAPER_PKGS $SHELL_PKGS"
+PKGS="$BUILD_PKGS $CENTRAL_PKGS $PRINT_PKGS $WALLPAPER_PKGS $SHELL_PKGS $LOOK_PKGS"
 if pacman -Si cachyos-fish-config >/dev/null 2>&1; then
     PKGS="$PKGS cachyos-fish-config"
 fi

@@ -11,8 +11,8 @@ use cosmic::iced::{Element, Subscription};
 use std::time::Duration;
 
 const ID: u32 = 0;
-/// A frame while something moves, as the taskbar's.
-const FRAME: Duration = Duration::from_millis(16);
+/// A frame while something moves, tuned for high-refresh displays (0% idle cost).
+const FRAME: Duration = Duration::from_millis(8);
 /// How far above its middle the icon grows from (see `zoomed::icon_transformation`).
 const ANCHOR_SHIFT: f32 = 0.14;
 
@@ -151,10 +151,14 @@ mod tests {
         let mut zoom = ButtonZoom::default();
         for round in 0..3 {
             zoom.hover(true);
-            run(&mut zoom, 700);
-            assert!(zoom.fx.scale_of(ID) > 1.4, "round {round}: {}", zoom.fx.scale_of(ID));
+            run(&mut zoom, 350);
+            assert!(
+                (zoom.fx.scale_of(ID) - PEAK_MAGNIFICATION).abs() < 0.02,
+                "round {round}: {}",
+                zoom.fx.scale_of(ID)
+            );
             zoom.hover(false);
-            run(&mut zoom, 1500);
+            run(&mut zoom, 450);
             assert_eq!(zoom.fx.scale_of(ID), 1.0, "round {round}");
         }
     }
@@ -165,11 +169,11 @@ mod tests {
         assert!(!zoom.animating());
         zoom.hover(true);
         assert!(zoom.animating());
-        run(&mut zoom, 700);
-        assert!((zoom.fx.scale_of(ID) - PEAK_MAGNIFICATION).abs() < 0.03);
+        run(&mut zoom, 350);
+        assert!((zoom.fx.scale_of(ID) - PEAK_MAGNIFICATION).abs() < 0.02);
         assert!(!zoom.animating(), "resting under the pointer needs no frames");
         zoom.hover(false);
-        run(&mut zoom, 1500);
+        run(&mut zoom, 450);
         assert_eq!(zoom.fx.scale_of(ID), 1.0);
         assert!(!zoom.animating());
     }

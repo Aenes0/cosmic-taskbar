@@ -5,9 +5,9 @@
 
 pub use crate::shared::anim::Spring;
 
-/// Spring constants: snappy open with a hint of overshoot, fast clean close.
-pub const OPEN: (f32, f32) = (750.0, 48.0);
-pub const CLOSE: (f32, f32) = (900.0, 56.0);
+/// Spring constants: critically damped Fluent motion — firm open (~180ms), crisp close (~110ms).
+pub const OPEN: (f32, f32) = (920.0, 60.0);
+pub const CLOSE: (f32, f32) = (1400.0, 75.0);
 
 /// The menu's offset from its place at spring position `pos` (0 = away,
 /// 1 = in place), when `travel` px is the way out of the screen: it slides as

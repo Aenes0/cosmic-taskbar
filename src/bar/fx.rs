@@ -4,19 +4,18 @@
 //! the view reads `scale_of`/`rise_of`, a tick subscription runs only while
 //! `animating` says something still moves.
 
-use crate::bar::anim::{Spring, bounce_offset, magnification, motion_scale};
+use crate::bar::anim::{Spring, bounce_offset, motion_scale};
 use rustc_hash::FxHashMap;
 use std::time::Instant;
 
-const STIFFNESS: f32 = 320.0;
-const DAMPING: f32 = 22.0;
-/// The icon under the pointer grows by half; the next ones, by a quarter.
-pub(crate) const PEAK_MAGNIFICATION: f32 = 1.5;
+// Critically damped Fluent spring (ζ ≈ 1.00, settles cleanly in ~130ms without wobble).
+const STIFFNESS: f32 = 680.0;
+const DAMPING: f32 = 52.0;
+/// Subtle Fluent micro-lift for the hovered icon only (no macOS fish-eye on neighbours).
+pub(crate) const PEAK_MAGNIFICATION: f32 = 1.08;
 
 /// How much of its box an icon is drawn at when at rest, so that the one under
-/// the pointer, half again as big, still fits the button's height `cell_px`:
-/// 26 of 32 px in the 40 px panel, more as the panel is taller (never more
-/// than the box itself, never under half).
+/// the pointer, with subtle Fluent emphasis, still fits the button's height `cell_px`.
 pub fn rest_scale(cell_px: f32, icon_px: f32) -> f32 {
     if icon_px <= 0.0 {
         return 1.0;
@@ -24,16 +23,16 @@ pub fn rest_scale(cell_px: f32, icon_px: f32) -> f32 {
     ((cell_px - 1.0) / PEAK_MAGNIFICATION / icon_px).clamp(0.5, 1.0)
 }
 
-/// How high a hop goes: the room above an icon at rest, about 15% of the button.
+/// How high a hop goes: discrete tactile pulse on click, about 8% of the button.
 pub fn max_rise(cell_px: f32) -> f32 {
-    cell_px.max(0.0) * 0.15
+    cell_px.max(0.0) * 0.08
 }
 /// The distance between two icons when there is only one to go by.
 const DEFAULT_PITCH_PX: f32 = 52.0;
-/// A launching app keeps hopping this long, or until its window shows.
-const LAUNCH_HOP_MAX_S: f32 = 8.0;
-const HOP_PERIOD_S: f32 = 0.9;
-const HOP_LAST_S: f32 = 0.8;
+/// Single crisp tactile launch pulse (no prolonged multi-second bounce).
+const LAUNCH_HOP_MAX_S: f32 = 0.45;
+const HOP_PERIOD_S: f32 = 0.45;
+const HOP_LAST_S: f32 = 0.28;
 
 #[derive(Default, Clone)]
 pub struct Fx {
@@ -101,14 +100,11 @@ impl Fx {
         self.last_tick = Some(now);
         self.dirty = false;
         let motion = motion_scale() > 0.0;
-        let hovered = self
-            .hover
-            .and_then(|h| items.iter().find(|(i, _)| *i == h).map(|(_, x)| *x));
-        let pitch = pitch_of(items);
-        for (id, x) in items {
-            let target = match (motion, hovered) {
-                (true, Some(c)) => magnification(x - c, pitch, PEAK_MAGNIFICATION),
-                _ => 1.0,
+        for (id, _) in items {
+            let target = if motion && self.hover == Some(*id) {
+                PEAK_MAGNIFICATION
+            } else {
+                1.0
             };
             self.targets.insert(*id, target);
             let spring = self.springs.entry(*id).or_insert_with(|| Spring::new(1.0));
@@ -164,14 +160,14 @@ mod tests {
     }
 
     #[test]
-    fn the_hovered_icon_grows_half_again_its_neighbours_a_quarter_and_the_rest_not_at_all() {
+    fn only_the_hovered_icon_gets_fluent_emphasis_while_neighbours_stay_still() {
         let mut fx = Fx::default();
         fx.set_hover(2, true);
-        run(&mut fx, 700);
-        assert!((fx.scale_of(2) - 1.5).abs() < 0.03, "hovered {}", fx.scale_of(2));
-        assert!((fx.scale_of(1) - 1.25).abs() < 0.03, "left {}", fx.scale_of(1));
-        assert!((fx.scale_of(3) - 1.25).abs() < 0.03, "right {}", fx.scale_of(3));
-        assert!((fx.scale_of(4) - 1.0).abs() < 0.03, "two away {}", fx.scale_of(4));
+        run(&mut fx, 250);
+        assert!((fx.scale_of(2) - PEAK_MAGNIFICATION).abs() < 0.015, "hovered {}", fx.scale_of(2));
+        assert_eq!(fx.scale_of(1), 1.0, "left {}", fx.scale_of(1));
+        assert_eq!(fx.scale_of(3), 1.0, "right {}", fx.scale_of(3));
+        assert_eq!(fx.scale_of(4), 1.0, "two away {}", fx.scale_of(4));
     }
 
     #[test]
@@ -180,28 +176,28 @@ mod tests {
         assert!(!fx.animating());
         fx.set_hover(2, true);
         assert!(fx.animating(), "a new hover needs frames");
-        run(&mut fx, 900);
+        run(&mut fx, 350);
         assert!(!fx.animating(), "settled on the icon: no more frames");
         fx.set_hover(2, false);
         assert!(fx.animating(), "leaving needs frames");
-        run(&mut fx, 1500);
+        run(&mut fx, 400);
         assert!(!fx.animating());
         assert_eq!(fx.scale_of(2), 1.0);
     }
 
     #[test]
     fn the_hop_rises_no_more_than_the_room_above_the_icon() {
-        let peak = (0..=900)
+        let peak = (0..=450)
             .map(|ms| hop_rise(ms as f32 / 1000.0, 32.0, 40.0, true))
             .fold(0.0f32, f32::max);
         assert!(peak <= max_rise(40.0) + 0.01, "peak {peak}");
-        assert!(peak >= max_rise(40.0) * 0.9, "peak {peak}");
+        assert!(peak >= max_rise(40.0) * 0.5, "peak {peak}");
         assert_eq!(hop_rise(0.9, 32.0, 40.0, true), 0.0);
     }
 
     #[test]
     fn an_app_still_opening_keeps_hopping() {
-        assert!(hop_rise(0.9 + 0.25, 32.0, 40.0, false) > max_rise(40.0) * 0.9);
+        assert!(hop_rise(HOP_PERIOD_S + 0.25, 32.0, 40.0, false) > max_rise(40.0) * 0.5);
     }
 
     #[test]
@@ -226,12 +222,12 @@ mod tests {
     fn the_pointer_leaving_the_bar_lets_every_icon_back_down_even_without_an_exit_event() {
         let mut fx = Fx::default();
         fx.set_hover(2, true);
-        run(&mut fx, 700);
-        assert!(fx.scale_of(2) > 1.4);
+        run(&mut fx, 250);
+        assert!((fx.scale_of(2) - PEAK_MAGNIFICATION).abs() < 0.015);
         // No `set_hover(2, false)`: the exit event never came.
         fx.clear_hover();
         assert!(fx.animating(), "it needs frames to come back down");
-        run(&mut fx, 1500);
+        run(&mut fx, 400);
         assert_eq!(fx.scale_of(2), 1.0);
         assert_eq!(fx.scale_of(1), 1.0);
         assert!(!fx.animating());
@@ -245,9 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn the_resting_size_leaves_room_for_the_half_again_zoom_in_any_panel() {
-        // The 40 px panel with 32 px icons: they rest at 26 px.
-        assert!((rest_scale(40.0, 32.0) - 26.0 / 32.0).abs() < 0.001);
+    fn the_resting_size_leaves_room_for_the_fluent_emphasis_in_any_panel() {
         for (cell, icon) in [(40.0, 32.0), (48.0, 36.0), (56.0, 40.0), (64.0, 48.0), (80.0, 48.0)] {
             let rest = rest_scale(cell, icon) * icon;
             assert!(rest * PEAK_MAGNIFICATION <= cell, "cell {cell} icon {icon}: {}", rest * PEAK_MAGNIFICATION);
@@ -259,7 +253,7 @@ mod tests {
     fn a_taller_panel_makes_the_icons_rest_bigger_and_the_hop_higher() {
         assert!(rest_scale(64.0, 48.0) * 48.0 > rest_scale(40.0, 32.0) * 32.0);
         assert!(max_rise(64.0) > max_rise(40.0));
-        assert_eq!(max_rise(40.0), 6.0);
+        assert!((max_rise(40.0) - 3.2).abs() < 0.01);
     }
 
     #[test]

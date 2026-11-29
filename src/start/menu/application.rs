@@ -554,7 +554,7 @@ impl cosmic::Application for StartMenu {
                 Subscription::none()
             },
             if self.surface.is_some() && (self.closing || (self.ready && !self.anim.settled(1.0))) {
-                cosmic::iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimTick)
+                cosmic::iced::time::every(Duration::from_millis(8)).map(|_| Message::AnimTick)
             } else {
                 Subscription::none()
             },
@@ -700,7 +700,7 @@ impl cosmic::Application for StartMenu {
 /// How long after a close started a Toggle still counts as the click that
 /// closed it: pressing the Start button takes the keyboard from the open menu
 /// (which closes it) and then, by D-Bus, asks to toggle.
-const CLICK_THAT_CLOSED: Duration = Duration::from_millis(300);
+const CLICK_THAT_CLOSED: Duration = Duration::from_millis(200);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ToggleAction {

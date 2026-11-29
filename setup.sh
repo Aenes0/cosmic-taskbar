@@ -40,6 +40,7 @@ workspaces=io.github.Aenes0.CosmicWorkspacesButton
 their_workspaces=com.system76.CosmicPanelWorkspacesButton
 menu_service="(cosmic-taskbar|cosmic-ext-applet-start) --menu$"
 . "$script_dir/scripts/corner_wings.sh"
+. "$script_dir/scripts/win11_equilibrium.sh"
 
 if [ "$undo_mode" -eq 1 ]; then
     corner_undo "$panel/plugins_wings"
@@ -139,6 +140,8 @@ fi
 if [ -d "$panel" ] && [ "$(cat "$panel/keyboard_interactivity" 2>/dev/null)" != None ]; then
     echo None > "$panel/keyboard_interactivity"
 fi
+
+win11_equilibrium_apply
 
 if grep -qs "\"$ours\"" "$panel/plugins_center" "$panel/plugins_wings"; then
     echo "Taskbar and Start menu set: press Super."

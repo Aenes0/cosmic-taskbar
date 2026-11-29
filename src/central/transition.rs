@@ -18,10 +18,10 @@ use cosmic::iced::{
     window,
 };
 
-const BASE_DURATION_MS: u64 = 180;
+const BASE_DURATION_MS: u64 = 165;
 /// How far a page slides in from, in logical pixels.
-const SLIDE: f32 = 36.0;
-const DROP: f32 = 8.0;
+const SLIDE: f32 = 24.0;
+const DROP: f32 = 10.0;
 
 pub struct Transition<'a, Message> {
     key: u64,
@@ -65,9 +65,9 @@ impl State {
         (self.start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0)
     }
 
-    /// Ease out: fast, then settling.
+    /// Fluent Decelerate ease-out (quartic): snappy start, silky settle.
     fn eased(&self) -> f32 {
-        1.0 - (1.0 - self.progress()).powi(3)
+        1.0 - (1.0 - self.progress()).powi(4)
     }
 
     fn animating(&self) -> bool {

@@ -56,7 +56,7 @@ const PANEL_GAP: i32 = 8;
 const SCREEN_PAD: f32 = 8.0;
 const HIDE_PREVIEW_GRACE: Duration = Duration::from_millis(240);
 const MENU_SETTLING: Duration = crate::shared::tokens::FOCUS_SETTLING;
-const ANIM_FRAME: Duration = Duration::from_millis(16);
+const ANIM_FRAME: Duration = Duration::from_millis(8);
 const PREVIEW_REFRESH: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone)]
@@ -751,7 +751,7 @@ impl cosmic::Application for TaskbarPopups {
                 let now = Instant::now();
                 let dt = self.fade_last.map_or(0.0, |t| (now - t).as_secs_f32());
                 self.fade_last = Some(now);
-                self.fade.step(1.0, dt, 320.0, 28.0);
+                self.fade.step(1.0, dt, 720.0, 54.0);
                 if self.fade.settled_loose(1.0) {
                     self.fade = Spring::new(1.0);
                 }
@@ -761,7 +761,7 @@ impl cosmic::Application for TaskbarPopups {
                     } else {
                         0.0
                     };
-                    spring.step(target, dt, 380.0, 24.0);
+                    spring.step(target, dt, 680.0, 52.0);
                     if spring.settled_loose(target) {
                         *spring = Spring::new(target);
                     }
