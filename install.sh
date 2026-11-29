@@ -3,7 +3,8 @@
 #   ./install.sh                      -> ~/.local (includes in-session aenes-greeter)
 #   ./install.sh --with-boot-greeter  -> also installs/enables boot login screen (sudo)
 #   ./install.sh --with-power         -> also installs/enables economia-energia.service (sudo)
-#   ./install.sh --with-all           -> enables both --with-boot-greeter and --with-power
+#   ./install.sh --with-edid          -> also locks HDMI-A-1 EDID in initramfs/boot (sudo)
+#   ./install.sh --with-all           -> enables --with-boot-greeter, --with-power and --with-edid
 #   sudo ./install.sh /usr            -> system wide
 #
 # One program, cosmic-taskbar, for every part; each part still runs in a
@@ -15,16 +16,19 @@ cd "$(dirname "$0")"
 prefix=""
 with_boot_greeter=0
 with_power=0
+with_edid=0
 for arg in "$@"; do
     case "$arg" in
         --with-boot-greeter) with_boot_greeter=1 ;;
         --with-power) with_power=1 ;;
+        --with-edid) with_edid=1 ;;
         --with-all)
             with_boot_greeter=1
             with_power=1
+            with_edid=1
             ;;
         -h|--help)
-            echo "Uso: ./install.sh [PREFIX] [--with-boot-greeter] [--with-power] [--with-all]"
+            echo "Uso: ./install.sh [PREFIX] [--with-boot-greeter] [--with-power] [--with-edid] [--with-all]"
             exit 0
             ;;
         *)
@@ -121,6 +125,9 @@ for tool in extras/bin/*; do
     [ -f "$tool" ] || continue
     install -Dm0755 "$tool" "$bindir/$(basename "$tool")"
 done
+if [ "$prefix" = "$HOME/.local" ] && [ -x "$bindir/recuperar-monitores" ]; then
+    "$bindir/recuperar-monitores" --save-edid HDMI-A-1 >/dev/null 2>&1 || true
+fi
 if [ "$prefix" = "$HOME/.local" ]; then
     user_units="$HOME/.config/systemd/user"
     mkdir -p "$user_units"
@@ -174,6 +181,15 @@ if [ "$with_power" -eq 1 ] && [ -x "extras/power/install-economia-energia.sh" ];
     fi
 fi
 
+if [ "$with_edid" -eq 1 ] && [ -x "extras/display/apply-edid.sh" ]; then
+    echo "Locking HDMI-A-1 EDID in initramfs and bootloader..."
+    if [ "$(id -u)" -eq 0 ]; then
+        ./extras/display/apply-edid.sh
+    else
+        sudo ./extras/display/apply-edid.sh --user "${USER:-$(id -un)}"
+    fi
+fi
+
 # Puts the taskbar and the Start menu in the panel and on the keys (idempotent).
 # Only for the user's own install: a system-wide one has no user's panel to set.
 # Its stdin is closed so it asks nothing; the boot greeter and power were handled above.
@@ -188,4 +204,7 @@ if [ "$with_boot_greeter" -eq 0 ] && [ "$prefix" = "$HOME/.local" ] && ! systemc
 fi
 if [ "$with_power" -eq 0 ] && [ "$prefix" = "$HOME/.local" ] && ! systemctl is-enabled --quiet economia-energia.service 2>/dev/null; then
     echo "Tip: run ./install.sh --with-power (or --with-all) to also install economia-energia.service."
+fi
+if [ "$with_edid" -eq 0 ] && [ "$prefix" = "$HOME/.local" ] && [ ! -f /usr/lib/firmware/edid/hdmi-a-1.bin ]; then
+    echo "Tip: run ./install.sh --with-edid (or --with-all) to lock the HDMI-A-1 EDID in the kernel (prevents HDMI/monitor freezes)."
 fi
