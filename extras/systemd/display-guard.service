@@ -1,0 +1,19 @@
+[Unit]
+Description=Guardião de monitores (recupera quedas de EDID/HDMI e cosmic-bg)
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=%h/.local/bin/recuperar-monitores --watch
+Restart=on-failure
+RestartSec=3
+MemoryHigh=48M
+MemoryMax=96M
+TasksMax=16
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=graphical-session.target

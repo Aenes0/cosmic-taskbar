@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Guardião de monitores do COSMIC (EDID/HDMI e cosmic-bg).
+
+Subcomandos:
+  --check             Verifica se há saída conectada desativada ou cosmic-bg parado;
+                      só age quando há problema real.
+  --force             Reaplica o melhor modo disponível em cada monitor conectado,
+                      recalcula posições contíguas sem sobreposição e reinicia cosmic-bg.
+  --watch             Monitora eventos DRM via `udevadm monitor` (0% CPU em repouso)
+                      e dispara `--check` após debounce de 2.5s.
+  --save-edid [OUT]   Valida e salva o EDID atual do conector (padrão: HDMI-A-1).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import glob
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+UID = os.getuid()
+LOCK_PATH = Path(f"/tmp/recuperar-monitores-{UID}.lock")
+EDID_DIR = Path.home() / ".local/share/cosmic-taskbar/edid"
+FALLBACK_ORDER = ("HDMI-A-1", "DP-3", "DP-1")
+
+
+@dataclass
+class Mode:
+    width: int
+    height: int
+    refresh: float
+    current: bool = False
+    preferred: bool = False
+
+
+@dataclass
+class Output:
+    name: str
+    enabled: bool
+    pos_x: int | None = None
+    pos_y: int | None = None
+    transform: str = "normal"
+    vrr_support: bool = False
+    vrr_mode: str = "false"
+    modes: list[Mode] = field(default_factory=list)
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_HEADER_RE = re.compile(r"^([A-Za-z0-9-]+)\s+\((enabled|disabled)\)\s*$")
+_MODE_RE = re.compile(r"^\s*(\d+)x(\d+)\s+@\s+([\d.]+)\s+Hz(.*)$")
+
+
+def parse_cosmic_randr(text: str) -> list[Output]:
+    outputs: list[Output] = []
+    cur: Output | None = None
+    in_modes = False
+    for raw in text.splitlines():
+        raw = _ANSI_RE.sub("", raw)
+        m = _HEADER_RE.match(raw)
+        if m:
+            cur = Output(name=m.group(1), enabled=(m.group(2) == "enabled"))
+            outputs.append(cur)
+            in_modes = False
+            continue
+        if cur is None:
+            continue
+        stripped = raw.strip()
+        if stripped.startswith("Modes:"):
+            in_modes = True
+            continue
+        if in_modes:
+            mm = _MODE_RE.match(raw)
+            if mm:
+                flags = mm.group(4)
+                cur.modes.append(
+                    Mode(
+                        width=int(mm.group(1)),
+                        height=int(mm.group(2)),
+                        refresh=float(mm.group(3)),
+                        current="(current)" in flags,
+                        preferred="(preferred)" in flags,
+                    )
+                )
+            continue
+        if stripped.startswith("Position:"):
+            coords = stripped.split(":", 1)[1].strip()
+            parts = coords.split(",")
+            if len(parts) == 2:
+                try:
+                    cur.pos_x = int(parts[0])
+                    cur.pos_y = int(parts[1])
+                except ValueError:
+                    pass
+        elif stripped.startswith("Transform:"):
+            cur.transform = stripped.split(":", 1)[1].strip() or "normal"
+        elif stripped.startswith("Adaptive Sync Support:"):
+            cur.vrr_support = stripped.split(":", 1)[1].strip().lower() == "true"
+        elif stripped.startswith("Adaptive Sync:"):
+            cur.vrr_mode = stripped.split(":", 1)[1].strip()
+    return outputs
+
+
+def pick_best_mode(modes: list[Mode]) -> Mode | None:
+    if not modes:
+        return None
+    preferred = [m for m in modes if m.preferred]
+    pool = preferred if preferred else modes
+    return max(pool, key=lambda m: (m.width * m.height, m.refresh))
+
+
+def effective_width(mode: Mode, transform: str) -> int:
+    if "90" in transform or "270" in transform:
+        return mode.height
+    return mode.width
+
+
+def plan_recovery(outputs: list[Output]) -> list[tuple[Output, Mode, int, int]]:
+    def sort_key(o: Output) -> tuple[int, int, str]:
+        if o.pos_x is not None:
+            return (0, o.pos_x, o.name)
+        try:
+            idx = FALLBACK_ORDER.index(o.name)
+        except ValueError:
+            idx = len(FALLBACK_ORDER)
+        return (1, idx, o.name)
+
+    ordered = sorted(outputs, key=sort_key)
+    planned: list[tuple[Output, Mode, int, int]] = []
+    cursor_x = 0
+    for out in ordered:
+        mode = pick_best_mode(out.modes)
+        if mode is None:
+            continue
+        pos_y = max(0, out.pos_y) if out.pos_y is not None else 0
+        planned.append((out, mode, cursor_x, pos_y))
+        cursor_x += effective_width(mode, out.transform)
+    return planned
+
+
+def notify(title: str, body: str) -> None:
+    if shutil.which("notify-send"):
+        subprocess.run(
+            ["notify-send", "-a", "Guardião de Monitores", "-i", "video-display", title, body],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def ensure_cosmic_bg() -> bool:
+    res = subprocess.run(["pgrep", "-x", "cosmic-bg"], check=False, stdout=subprocess.DEVNULL)
+    if res.returncode == 0:
+        return False
+    if shutil.which("cosmic-bg"):
+        subprocess.Popen(
+            ["cosmic-bg"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    return False
+
+
+def restart_cosmic_bg() -> None:
+    subprocess.run(["pkill", "-x", "cosmic-bg"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.6)
+    ensure_cosmic_bg()
+    wp = Path.home() / ".local/bin/wallpapers-monitores"
+    if wp.is_file() and os.access(wp, os.X_OK):
+        subprocess.run([str(wp), "sincronizar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_randr_list() -> list[Output]:
+    res = subprocess.run(["cosmic-randr", "list"], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return []
+    return parse_cosmic_randr(res.stdout)
+
+
+def recover(force: bool) -> int:
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w") as lockf:
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        outputs = run_randr_list()
+        if not outputs:
+            return 1
+        has_disabled = any(not o.enabled for o in outputs)
+        if not force and not has_disabled:
+            ensure_cosmic_bg()
+            return 0
+
+        plan = plan_recovery(outputs)
+        degraded: list[str] = []
+        applied: list[str] = []
+        for out, mode, pos_x, pos_y in plan:
+            if not out.enabled:
+                subprocess.run(["cosmic-randr", "enable", out.name], check=False)
+                time.sleep(0.2)
+            base_cmd = [
+                "cosmic-randr",
+                "mode",
+                out.name,
+                str(mode.width),
+                str(mode.height),
+                "--pos-x",
+                str(pos_x),
+                "--pos-y",
+                str(pos_y),
+                "--transform",
+                out.transform,
+            ]
+            if out.vrr_support:
+                base_cmd.extend(["--adaptive-sync", "automatic"])
+            with_refresh = base_cmd + ["--refresh", f"{mode.refresh:.3f}"]
+            res = subprocess.run(with_refresh, check=False, capture_output=True, text=True)
+            if res.returncode != 0:
+                res = subprocess.run(base_cmd, check=False, capture_output=True, text=True)
+            if res.returncode == 0:
+                applied.append(f"{out.name}: {mode.width}x{mode.height}@{mode.refresh:.0f}Hz")
+            if out.name.startswith("HDMI") and mode.width < 1920:
+                degraded.append(f"{out.name} em {mode.width}x{mode.height} (EDID limitado)")
+
+        restart_cosmic_bg()
+        summary = ", ".join(applied) if applied else "sem alterações aplicadas"
+        if degraded:
+            summary += f"\nAviso: {'; '.join(degraded)}"
+        notify("Monitores recuperados", summary)
+        return 0
+
+
+def watch_drm() -> int:
+    while True:
+        proc = subprocess.Popen(
+            ["udevadm", "monitor", "--udev", "--subsystem-match=drm"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        try:
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                if "change" not in line and "add" not in line and "remove" not in line:
+                    continue
+                # Debounce de 2.5s drenando rajadas de eventos DRM.
+                deadline = time.monotonic() + 2.5
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    r, _, _ = select.select([fd], [], [], rem)
+                    if not r:
+                        break
+                    if not proc.stdout.readline():
+                        break
+                recover(force=False)
+        finally:
+            proc.terminate()
+            proc.wait()
+        time.sleep(3)
+
+
+def validate_edid(data: bytes) -> tuple[bool, str]:
+    if len(data) < 128 or data[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        return False, "cabeçalho EDID inválido ou vazio"
+    for blk in range(0, len(data), 128):
+        if blk + 128 <= len(data) and sum(data[blk : blk + 128]) % 256 != 0:
+            return False, f"checksum inválido no bloco {blk // 128}"
+    modes: list[str] = []
+    for off in (54, 72, 90, 108):
+        pclk = data[off] | (data[off + 1] << 8)
+        if pclk != 0:
+            hact = data[off + 2] | ((data[off + 4] & 0xF0) << 4)
+            vact = data[off + 5] | ((data[off + 7] & 0xF0) << 4)
+            modes.append(f"{hact}x{vact}")
+    return True, ", ".join(modes) if modes else "sem DTDs"
+
+
+def save_edid(connector: str) -> int:
+    matches = sorted(glob.glob(f"/sys/class/drm/card*-{connector}/edid"))
+    if not matches:
+        print(f"Conector {connector} não encontrado em /sys/class/drm.", file=sys.stderr)
+        return 1
+    data = Path(matches[0]).read_bytes()
+    ok, info = validate_edid(data)
+    if not ok:
+        print(f"EDID atual de {connector} inválido ({info}); não foi salvo.", file=sys.stderr)
+        return 1
+    EDID_DIR.mkdir(parents=True, exist_ok=True)
+    dest = EDID_DIR / f"{connector}.bin"
+    tmp = dest.with_suffix(".bin.tmp")
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+    print(f"EDID válido salvo em {dest} ({len(data)} bytes; modos DTD: {info}).")
+    print(
+        f"Se quiser travar no kernel contra quedas de EDID: "
+        f"sudo install -Dm0644 {dest} /usr/lib/firmware/edid/{connector.lower()}.bin "
+        f"e adicione drm.edid_firmware={connector}:edid/{connector.lower()}.bin no kernel."
+    )
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "--check"
+    if cmd == "--check":
+        return recover(force=False)
+    if cmd == "--force":
+        return recover(force=True)
+    if cmd == "--watch":
+        return watch_drm()
+    if cmd == "--save-edid":
+        connector = argv[2] if len(argv) > 2 else "HDMI-A-1"
+        return save_edid(connector)
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

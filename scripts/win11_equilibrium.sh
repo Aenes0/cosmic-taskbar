@@ -65,12 +65,75 @@ EOF
     fi
     rm -f "$_cosmic/com.system76.CosmicSettings.Shortcuts/v1"/.custom.tmp.* 2>/dev/null || true
 
-    # 2. Lei de Fitts na barra principal
+    # 1b. Modo área de trabalho única (evita janelas perdidas ao trocar monitor/HDMI)
+    _win11_write_if_changed "$_comp/pinned_workspaces" << 'EOF' || true
+[]
+EOF
+    _win11_write_if_changed "$_comp/workspaces" << 'EOF' || true
+(workspace_mode: OutputBound, workspace_layout: Vertical, action_on_typing: None, workspace_wraparound: false)
+EOF
+
+    # 2. Lei de Fitts na barra principal + remover botão de múltiplas áreas de trabalho
     _panel="$_cosmic/com.system76.CosmicPanel.Panel/v1"
     if [ -d "$_panel" ]; then
         printf 'false\n' | _win11_write_if_changed "$_panel/anchor_gap" || true
         printf '0\n' | _win11_write_if_changed "$_panel/margin" || true
         printf '0\n' | _win11_write_if_changed "$_panel/padding" || true
+        for _pf in "$_panel/plugins_center" "$_panel/plugins_wings"; do
+            if [ -f "$_pf" ]; then
+                _ptmp="$_pf.win11src.$$"
+                sed -e '/"io\.github\.Aenes0\.CosmicWorkspacesButton",/d' \
+                    -e '/"com\.system76\.CosmicPanelWorkspacesButton",/d' "$_pf" > "$_ptmp"
+                _win11_write_if_changed "$_pf" < "$_ptmp" || true
+                rm -f "$_ptmp"
+            fi
+        done
+    fi
+
+    # 2b. Desativar atalhos padrão de múltiplos workspaces (idempotente e atômico)
+    _custom="$_cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom"
+    if command -v python3 >/dev/null 2>&1; then
+        _ctmp="${_custom}.win11src.$$"
+        python3 - "$_custom" "$_ctmp" << 'PYEOF'
+import os, re, sys
+src, dst = sys.argv[1], sys.argv[2]
+text = open(src, "r", encoding="utf-8").read() if os.path.isfile(src) and os.path.getsize(src) > 0 else "{\n}\n"
+
+entries = []
+for k in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]:
+    entries.append((f'(modifiers: [Super], key: "{k}")', f'    (modifiers: [Super], key: "{k}"): Disable,'))
+    entries.append((f'(modifiers: [Super, Shift], key: "{k}")', f'    (modifiers: [Super, Shift], key: "{k}"): Disable,'))
+for k in ["Left", "Right", "Up", "Down", "h", "j", "k", "l"]:
+    entries.append((f'(modifiers: [Super, Ctrl], key: "{k}")', f'    (modifiers: [Super, Ctrl], key: "{k}"): Disable,'))
+    entries.append((f'(modifiers: [Super, Shift, Ctrl], key: "{k}")', f'    (modifiers: [Super, Shift, Ctrl], key: "{k}"): Disable,'))
+entries.append(('(modifiers: [Super], key: "w")', '    (modifiers: [Super], key: "w"): Disable,'))
+entries.append(('(modifiers: [], key: "XF86LaunchA")', '    (modifiers: [], key: "XF86LaunchA"): Disable,'))
+
+missing = []
+for needle, line in entries:
+    # Match exact key tuple regardless of whitespace or existing description
+    pat = re.escape(needle[:-1])
+    if not re.search(pat, text):
+        missing.append(line)
+
+if missing:
+    idx = text.rfind("}")
+    if idx == -1:
+        out = "{\n" + "\n".join(missing) + "\n}\n"
+    else:
+        head = text[:idx].rstrip()
+        if head and not head.endswith("{") and not head.endswith(","):
+            head += ","
+        out = head + "\n" + "\n".join(missing) + "\n" + text[idx:]
+else:
+    out = text
+
+os.makedirs(os.path.dirname(dst), exist_ok=True)
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(out)
+PYEOF
+        _win11_write_if_changed "$_custom" < "$_ctmp" || true
+        rm -f "$_ctmp"
     fi
 
     # 3. Geometria Fluent 2 (tema escuro + builder)

@@ -92,6 +92,17 @@ if ! grep -q "print-recorte" "$custom" 2>/dev/null; then
     fi
 fi
 
+# Super+Ctrl+Shift+R, emergency display recovery (`recuperar-monitores --force`).
+if ! grep -q "recuperar-monitores" "$custom" 2>/dev/null; then
+    line="    (modifiers: [Super, Ctrl, Shift], key: \"r\", description: Some(\"Recuperar monitores\")): Spawn(\"$bindir/recuperar-monitores --force\"),"
+    if [ -s "$custom" ] && grep -q "}" "$custom"; then
+        last=$(grep -n "}" "$custom" | tail -1 | cut -d: -f1)
+        sed -i "${last}i\\$line" "$custom"
+    else
+        printf '{\n%s\n}\n' "$line" > "$custom"
+    fi
+fi
+
 # Alt+Tab / Super+Tab: migrate legacy CosmicWorkspaces ShowSwitcherOn bindings
 # to our isolated `io.github.Aenes0.CosmicSwitcher` D-Bus service.
 if [ -f "$custom" ]; then
@@ -121,10 +132,9 @@ if [ -f "$center" ] && ! grep -q "\"$start\"" "$center"; then
     grep -q "\"$start\"" "$center" || sed -i "s|^Some(\[|Some([\n    \"$start\",|" "$center"
 fi
 
-# The taskbar where COSMIC's app tray is, and the workspaces' button, with
-# the taskbar's zoom, where COSMIC's was.
+# The taskbar replaces COSMIC's app tray; single-workspace mode removes the workspaces button.
 for f in "$panel/plugins_center" "$panel/plugins_wings"; do
-    [ -f "$f" ] && sed -i -e "s|\"$theirs\"|\"$ours\"|" -e "s|\"$their_workspaces\"|\"$workspaces\"|" "$f"
+    [ -f "$f" ] && sed -i -e "s|\"$theirs\"|\"$ours\"|" -e "/\"$their_workspaces\",/d" -e "/\"$workspaces\",/d" "$f"
 done
 # The corner's applets become the Canto (which now integrates background apps,
 # system bar icons, Central, clock, and show desktop), so remove the external

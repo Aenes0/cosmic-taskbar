@@ -5,6 +5,7 @@
 //! `ext_foreign_toplevel_list_v1` + `zcosmic_toplevel_info_v1` +
 //! `zcosmic_toplevel_manager_v1` + `ext_image_copy_capture_v1`.
 
+use std::collections::HashMap;
 use std::os::{
     fd::{FromRawFd, RawFd},
     unix::net::UnixStream,
@@ -13,6 +14,7 @@ use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use cosmic::cctk::{
     self,
@@ -30,11 +32,15 @@ use cosmic::cctk::{
     toplevel_info::{ToplevelInfoHandler, ToplevelInfoState},
     toplevel_management::{ToplevelManagerHandler, ToplevelManagerState},
     wayland_client::{
-        Connection, QueueHandle, WEnum,
+        Connection, Proxy, QueueHandle, WEnum,
         globals::registry_queue_init,
         protocol::{wl_output::WlOutput, wl_seat::WlSeat},
     },
-    wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+    wayland_protocols::ext::{
+        foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+        workspace::v1::client::ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
+    },
+    workspace::{WorkspaceHandler, WorkspaceState},
 };
 use cosmic::iced::{
     Subscription,
@@ -99,6 +105,7 @@ struct State {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
+    workspace_state: WorkspaceState,
     info: ToplevelInfoState,
     manager: ToplevelManagerState,
     capture: CaptureState,
@@ -106,9 +113,103 @@ struct State {
     tx: mpsc::Sender<WaylandEvent>,
     dirty: bool,
     last: Option<Vec<WinInfo>>,
+    last_rescued: HashMap<String, Instant>,
+}
+
+const RESCUE_DEBOUNCE: Duration = Duration::from_secs(1);
+const RESCUE_TTL: Duration = Duration::from_secs(30);
+
+/// Pure rescue target selector for single-workspace enforcement.
+/// Returns `Some(active_idx)` when a window sits exclusively on inactive workspaces,
+/// preferring an active workspace on one of its current outputs or a non-HDMI fallback.
+fn pick_rescue_target<W: Eq + std::hash::Hash, O: Eq + std::hash::Hash>(
+    win_workspaces: &std::collections::HashSet<W>,
+    win_outputs: &std::collections::HashSet<O>,
+    active: &[(W, O, Option<&str>)],
+) -> Option<usize> {
+    if win_workspaces.is_empty() || active.is_empty() {
+        return None;
+    }
+    if active.iter().any(|(aw, _, _)| win_workspaces.contains(aw)) {
+        return None;
+    }
+    if let Some(idx) = active
+        .iter()
+        .position(|(_, ao, _)| win_outputs.contains(ao))
+    {
+        return Some(idx);
+    }
+    active
+        .iter()
+        .position(|(_, _, name)| name.is_some_and(|n| !n.starts_with("HDMI")))
+        .or(Some(0))
 }
 
 impl State {
+    fn enforce_single_workspace(&mut self) {
+        if self.manager.manager.version() < 4 {
+            return;
+        }
+        let now = Instant::now();
+        self.last_rescued
+            .retain(|_, at| now.saturating_duration_since(*at) < RESCUE_TTL);
+
+        let active: Vec<(ExtWorkspaceHandleV1, WlOutput, Option<String>)> = self
+            .workspace_state
+            .workspace_groups()
+            .filter_map(|group| {
+                let output = group.outputs.first()?.clone();
+                let output_name = self.output_state.info(&output).and_then(|i| i.name);
+                let ws = group
+                    .workspaces
+                    .iter()
+                    .filter_map(|h| self.workspace_state.workspace_info(h))
+                    .find(|w| w.state.contains(ext_workspace_handle_v1::State::Active))?;
+                Some((ws.handle.clone(), output, output_name))
+            })
+            .collect();
+
+        if active.is_empty() {
+            return;
+        }
+
+        let active_refs: Vec<(ExtWorkspaceHandleV1, WlOutput, Option<&str>)> = active
+            .iter()
+            .map(|(w, o, n)| (w.clone(), o.clone(), n.as_deref()))
+            .collect();
+
+        let mut moved = false;
+        for t in self.info.toplevels() {
+            let Some(target_idx) = pick_rescue_target(&t.workspace, &t.output, &active_refs) else {
+                continue;
+            };
+            let Some(cosmic_handle) = t.cosmic_toplevel.as_ref() else {
+                continue;
+            };
+            if self
+                .last_rescued
+                .get(&t.identifier)
+                .is_some_and(|at| now.saturating_duration_since(*at) < RESCUE_DEBOUNCE)
+            {
+                continue;
+            }
+            let (target_ws, target_output, target_name) = &active[target_idx];
+            tracing::info!(
+                id = %t.identifier,
+                app_id = %t.app_id,
+                output = ?target_name,
+                "single-workspace guardian: moving window out of inactive workspace"
+            );
+            self.manager
+                .manager
+                .move_to_ext_workspace(cosmic_handle, target_ws, target_output);
+            self.last_rescued.insert(t.identifier.clone(), now);
+            moved = true;
+        }
+        if moved {
+            let _ = self.conn.flush();
+        }
+    }
     fn report(&mut self) {
         if !std::mem::take(&mut self.dirty) {
             return;
@@ -215,6 +316,7 @@ fn run_worker(
         conn: conn.clone(),
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
+        workspace_state: WorkspaceState::new(&registry_state, &qh),
         capture: CaptureState::new(&globals, &qh),
         worker: None,
         registry_state,
@@ -223,6 +325,7 @@ fn run_worker(
         tx,
         dirty: true,
         last: None,
+        last_rescued: HashMap::new(),
     };
     state.worker = state.capture.data(&conn, &qh).map(|data| {
         let done = move |id: String, image: Option<image::RgbaImage>| {
@@ -284,12 +387,24 @@ impl OutputHandler for State {
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
         self.dirty = true;
+        self.enforce_single_workspace();
     }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
         self.dirty = true;
     }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {
         self.dirty = true;
+        self.enforce_single_workspace();
+    }
+}
+
+impl WorkspaceHandler for State {
+    fn workspace_state(&mut self) -> &mut WorkspaceState {
+        &mut self.workspace_state
+    }
+
+    fn done(&mut self) {
+        self.enforce_single_workspace();
     }
 }
 
@@ -304,6 +419,7 @@ impl ToplevelInfoHandler for State {
         _: &ExtForeignToplevelHandleV1,
     ) {
         self.dirty = true;
+        self.enforce_single_workspace();
     }
     fn update_toplevel(
         &mut self,
@@ -312,6 +428,7 @@ impl ToplevelInfoHandler for State {
         _: &ExtForeignToplevelHandleV1,
     ) {
         self.dirty = true;
+        self.enforce_single_workspace();
     }
     fn toplevel_closed(
         &mut self,
@@ -338,7 +455,46 @@ impl ToplevelManagerHandler for State {
 
 cctk::delegate_toplevel_info!(State);
 cctk::delegate_toplevel_manager!(State);
+cctk::delegate_workspace!(State);
 capture::delegate_capture!(State);
 sctk::delegate_seat!(State);
 sctk::delegate_output!(State);
 sctk::delegate_registry!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn active_window_is_not_rescued() {
+        let active = vec![(1u32, 10u32, Some("DP-3")), (2, 20, Some("HDMI-A-1"))];
+        assert_eq!(
+            pick_rescue_target(&HashSet::from([2]), &HashSet::from([20]), &active),
+            None
+        );
+        assert_eq!(
+            pick_rescue_target::<u32, u32>(&HashSet::new(), &HashSet::from([20]), &active),
+            None
+        );
+    }
+
+    #[test]
+    fn inactive_window_moves_to_same_output_active_or_non_hdmi_fallback() {
+        let active = vec![
+            (1u32, 10u32, Some("HDMI-A-1")),
+            (2, 20, Some("DP-3")),
+            (3, 30, Some("DP-1")),
+        ];
+        // Prefers active workspace on its own output (DP-1 -> index 2).
+        assert_eq!(
+            pick_rescue_target(&HashSet::from([99]), &HashSet::from([30]), &active),
+            Some(2)
+        );
+        // When its previous output disappeared (99), prefers non-HDMI (DP-3 -> index 1).
+        assert_eq!(
+            pick_rescue_target(&HashSet::from([99]), &HashSet::from([99]), &active),
+            Some(1)
+        );
+    }
+}
