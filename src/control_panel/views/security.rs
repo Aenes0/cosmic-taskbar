@@ -174,7 +174,7 @@ fn privacy_group(app: &ControlPanel) -> Element<'_, Message> {
         "rm -rf \"${XDG_DATA_HOME:-$HOME/.local/share}/cosmic-central/clipboard\"* ",
         "\"${XDG_DATA_HOME:-$HOME/.local/share}/recently-used.xbel\" ",
         "\"${XDG_CACHE_HOME:-$HOME/.cache}/thumbnails\"/* 2>/dev/null || true; ",
-        "systemctl --user restart central-clipboard.service 2>/dev/null || true; ",
+        "systemctl --user restart cosmic-taskbar-shell.service 2>/dev/null || true; ",
         "echo 'Rastros limpos (Área de transferência, arquivos recentes e miniaturas).'"
     );
     let vpn = !sec.vpn_iface.is_empty();

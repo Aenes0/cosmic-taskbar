@@ -7,11 +7,12 @@
 //! category, in a grid or a list; the user and the power button at the foot.
 //! It shows at once, without rising from the panel.
 //!
-//! The menu is the program run with `--menu`, a layer surface over the
-//! screen, not an applet's popup: so the Super key, a shortcut, can open
-//! it, and it gets the keyboard. The first run stays, hidden between uses;
-//! the next ones ask it, over D-Bus, to show or hide, and leave. Run as the
-//! panel runs applets, without it, it is the button, which does the same.
+//! The menu is a layer surface over the screen, not an applet's popup: so the
+//! Super key, a shortcut, can open it, and it gets the keyboard. It is a part
+//! of the shell, hidden between uses; the button and the shortcuts (`--menu`,
+//! `--tools`, which are `ctl` commands) tell the shell, over its socket, to
+//! show or hide it. Run as the panel runs applets, without the shell, the
+//! program is the button, which does the same.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -25,7 +26,6 @@ use std::{
 
 use cosmic::{
     Element, Task, app,
-    cctk::sctk::reexports::calloop,
     cosmic_config::{Config, ConfigGet, ConfigSet},
     desktop::{IconSourceExt, fde},
     iced::{
@@ -47,6 +47,7 @@ use cosmic::{
     widget::{self, button, icon, text_input},
 };
 
+use crate::shell::surfaces::{Kind, Surfaces};
 use crate::start::texts::texts;
 use crate::start::uninstall::{self, Plan};
 
@@ -55,7 +56,6 @@ const MENU_BODY: &str = "menu-body";
 
 mod anchor;
 mod application;
-use crate::shared::capture;
 use crate::shared::preview_card as shared_card;
 mod desktop_entry;
 mod drag;
@@ -64,12 +64,13 @@ mod drop;
 mod events;
 mod group_ui;
 mod groups;
+mod hosted;
 mod icon_cache;
-mod icon_raster;
+pub(crate) mod icon_raster;
 mod trim;
 mod launch;
 mod load;
-mod load_icons;
+pub(crate) mod load_icons;
 mod metrics;
 mod open_glue;
 mod open_groups;
@@ -86,31 +87,28 @@ mod resize;
 mod resize_glue;
 mod search;
 mod service;
+mod shell_feed;
 mod start_button;
 mod workspaces_button;
 mod style;
 mod tiles;
-mod toplevels;
 mod uninstall_flow;
 mod uninstall_ui;
 pub use launch::{self_exe, spawn_clean};
 pub use load::migrate;
-pub use service::{toggle_running, tools_running};
 pub use start_button::StartButton;
 pub use workspaces_button::WorkspacesButton;
 pub use style::{Palette, flat_class, symbolic};
-pub use toplevels::show_desktop;
 use drag_glue::{drop_before, dragged, draggable, tile_overlay, unpin_bar_at};
 use launch::spawn;
-use load::{app_for_id, avatar, config, find_app, fold, load_groups, load_pinned, locales, panel_on_top, reload_apps, same_entry, save_groups, save_pinned, user_name};
+use load::{app_for_id, avatar, config, find_app, fold, load_groups, locales, panel_on_top, reload_apps, same_entry, user_name};
 use metrics::Metrics;
 use pages::Pick;
 use popup::focus_id;
-use recent_files::{ago, file_times, load_recents, now, put_first};
+use recent_files::{ago, file_times, now, put_first};
 use service::dbus_service;
 use style::{folder_class, named_icon, palette, pill_class, px};
 use tiles::{ellipsize, icons_of};
-use toplevels::windows_subscription;
 use uninstall_ui::{Dialog, Event as DialogEvent, Phase};
 
 pub const APP_ID: &str = "io.github.Aenes0.CosmicStart.Menu";
@@ -141,10 +139,8 @@ fn scoped(scope: &str, key: &str) -> widget::Id {
 
 static SEARCH: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("start-search"));
 static HOME: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("start-home"));
-/// Whether the menu shows, for the windows' thread.
+/// Whether the menu shows, for the pageout thread (`trim`).
 static WINDOWS_SHOWN: AtomicBool = AtomicBool::new(false);
-/// Whether the window preview shows, for the capture thread.
-static PREVIEW_SHOWN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub struct AppEntry {
@@ -156,7 +152,8 @@ pub struct AppEntry {
     exec: Option<String>,
     terminal: bool,
     icon: icon::Handle,
-    /// Pre-rendered icons for the CPU renderer; empty with wgpu.
+    /// Pre-rendered icons, made off the UI thread (`load_apps`); empty when an icon cannot be
+    /// matched to the pixel, which then draws as its handle.
     rasters: AppRasters,
     /// The name, the generic name, the keywords…, folded, to search in.
     haystack: String,
@@ -222,6 +219,14 @@ pub struct RecentFile {
     when: i64,
 }
 
+/// The recent files, read for the pool to hand to the menu (`Message::Recents`): their icons are
+/// looked up in the theme here too, so the UI thread finds them ready (`refill_file_icons`).
+fn load_recents() -> Vec<RecentFile> {
+    let recents = recent_files::load_recents();
+    load_icons::prepare_file_icons(&recents, named_icon);
+    recents
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Home,
@@ -273,6 +278,10 @@ pub enum Message {
     Escape,
     Focus,
     Focused(window::Id),
+    /// The surface was configured for the first time: the compositor has it.
+    Opened(window::Id),
+    /// A deadline of the shell's machine of surfaces came due (hosted by the shell only).
+    SurfaceTick,
     Resized(window::Id, iced::Size),
     Apps(u64, Arc<Vec<AppEntry>>),
     Trim,
@@ -283,13 +292,16 @@ pub enum Message {
     /// The wait for the content is over: show what there is.
     Ready,
     Recents(Vec<RecentFile>),
-    Windows(Vec<Window>),
-    WindowsReady(calloop::channel::Sender<Command>),
-    /// The thumbnail of a window, or `None` when it could not be taken.
-    Thumb(String, Option<shared_card::Picture>),
+    /// The pinned apps changed in the shell (an edit of the bar's, or of ours coming back).
+    PinnedChanged(Vec<String>),
+    /// The shell's index of apps changed.
+    AppsChanged,
     Query(String),
     TypeAhead(String),
     Move(i32),
+    /// A key's message, with the window it came from: the shell hosts other parts that take the
+    /// keyboard, and only this menu's own surface counts here.
+    On(window::Id, Box<Message>),
     Submit,
     Page(Page),
     ExpandPinned(bool),
@@ -341,16 +353,6 @@ pub enum Message {
     PreviewRefresh,
 }
 
-#[derive(Clone, Debug)]
-pub enum Command {
-    /// Send the windows as they are now: the menu shows.
-    Refresh,
-    Activate(String),
-    Close(String),
-    /// Take the thumbnails of these windows.
-    Capture(Vec<String>),
-}
-
 pub struct StartMenu {
     core: app::Core,
     surface: Option<window::Id>,
@@ -387,8 +389,8 @@ pub struct StartMenu {
     ready: bool,
     /// The recent files of this opening have come.
     recents_seen: bool,
-    /// The application folders as they were when the apps were read.
-    apps_signature: Option<u64>,
+    /// The revision of the shell's index of apps when the apps were read.
+    apps_rev: Option<u64>,
     apps: Arc<Vec<AppEntry>>,
     recents: Vec<RecentFile>,
     /// Icons of the windows with no app, by app id; filled on update.
@@ -401,16 +403,16 @@ pub struct StartMenu {
     generic_file_icon: icon::Handle,
     /// The apps opened from here, the last first, with when.
     launched: Vec<(String, i64)>,
+    /// What the menu saves while it runs (the apps used, the view, the size): kept in memory,
+    /// written off the UI thread.
+    prefs: load::PrefStore,
     windows: Vec<Window>,
-    windows_tx: Option<calloop::channel::Sender<Command>>,
-    /// The thumbnails of the windows, by id; gone when the menu hides.
-    thumbs: HashMap<String, shared_card::Picture>,
+    /// The ids of the windows by when they first appeared, as the strip lists them.
+    window_order: Vec<String>,
     /// The id of the window card the pointer is on in the preview.
     preview_hot: Option<String>,
     /// The window preview's hover state.
     hover: preview::Hover,
-    /// Windows whose thumbnail was asked and has not come.
-    capturing: HashSet<String>,
     /// COSMIC_START_PREVIEW=windows:<app>: open that app's preview once.
     preview_pending: Option<String>,
     pinned: Vec<String>,
@@ -444,6 +446,12 @@ pub struct StartMenu {
     /// after closing Tools opens Start instead of being treated as a duplicate toggle).
     last_was_tools: bool,
     power_open: bool,
+    /// Hosted by the shell: its surface is also kept in `surfaces`, which decides its
+    /// confirmation, its focus and the screen that went.
+    in_shell: bool,
+    surfaces: Surfaces,
+    /// The sequence the machine's tokens carry (one connection, `conn` 0).
+    surface_seq: u64,
 }
 
 impl StartMenu {
@@ -501,12 +509,12 @@ impl StartMenu {
             ..Default::default()
         });
         WINDOWS_SHOWN.store(true, Ordering::Relaxed);
-        if let Some(tx) = &self.windows_tx {
-            _ = tx.send(Command::Refresh);
-        }
-        // Apps come and go, but seldom: read them again only when a folder
-        // of them changed. Files are quick to look at, each time.
-        let apps = reload_apps(self.apps_signature);
+        // The windows and the pinned apps are the shell's: read as they are now.
+        self.sync_pinned();
+        let windows = self.refresh_windows();
+        // Apps come and go, but seldom: read them again only when the shell's index changed.
+        // Files are quick to look at, each time.
+        let apps = reload_apps(self.apps_rev);
         let recents = Task::perform(
             async { tokio::task::spawn_blocking(load_recents).await.unwrap_or_default() },
             |recents| cosmic::action::app(Message::Recents(recents)),
@@ -524,7 +532,8 @@ impl StartMenu {
             crate::shared::overlay::dismiss_others(crate::shared::overlay::Overlay::Start).await;
             cosmic::action::app(Message::Nothing)
         });
-        Task::batch([surface, size, apps, recents, focus, ready, dismiss])
+        let opened = self.opened(Kind::Start);
+        Task::batch([surface, size, windows, apps, recents, focus, ready, dismiss, opened])
     }
 
     /// Opens the Win+X tools menu immediately without triggering Start menu
@@ -562,7 +571,8 @@ impl StartMenu {
             crate::shared::overlay::dismiss_others(crate::shared::overlay::Overlay::Start).await;
             cosmic::action::app(Message::Nothing)
         });
-        Task::batch([surface, size, dismiss])
+        let opened = self.opened(Kind::Tools);
+        Task::batch([surface, size, dismiss, opened])
     }
 
     /// Starts the menu's showing once its content is here (or it waited enough).
@@ -590,14 +600,13 @@ impl StartMenu {
             return Task::none();
         };
         self.hidden_at = Instant::now();
+        self.forget_surface();
         self.last_was_tools = self.tools;
         self.commit_name();
         self.cancel_drag();
         self.resize_cancel();
-        self.thumbs.clear();
         // Through the state machine: the generations never go back to 0.
         self.preview_close();
-        self.capturing.clear();
         self.preview_hot = None;
         WINDOWS_SHOWN.store(false, Ordering::Relaxed);
         // What drawing it took goes back to the system, once it is gone.
@@ -652,7 +661,7 @@ impl StartMenu {
     /// Resolves the icons of the recent files (not on the view).
     fn refill_file_icons(&mut self) {
         let wanted = self.recents.iter().map(|f| (f.path.as_str(), f.icons.iter().map(String::as_str).collect()));
-        self.file_icons.refill(wanted, named_icon);
+        self.file_icons.refill(wanted, load_icons::file_icon);
     }
 
     /// The pinned apps and groups that exist, in their order, with their index in `self.pinned`.

@@ -15,7 +15,7 @@ use resvg::{tiny_skia, usvg};
 use std::sync::{Arc, Mutex};
 
 /// Width, height and straight (not premultiplied) RGBA bytes.
-type Raw = (u32, u32, Vec<u8>);
+pub(crate) type Raw = (u32, u32, Vec<u8>);
 
 /// Largest SVG (file or bytes) that is pre-rasterized. The release build aborts
 /// on a panic and `resvg::render` runs at load, so a huge or hostile SVG could
@@ -25,15 +25,21 @@ const MAX_SVG_BYTES: usize = 256 * 1024;
 /// The handle that draws as `widget::icon(handle.clone()).size(size)` does, or
 /// None to keep the original. Makes a new image id on each call: call it at
 /// load, never in a view.
-pub(super) fn prerender(handle: &icon::Handle, size: u16) -> Option<icon::Handle> {
+pub(crate) fn prerender(handle: &icon::Handle, size: u16) -> Option<icon::Handle> {
+    let (width, height, pixels) = prerender_pixels(handle, size)?;
+    Some(icon::from_raster_pixels(width, height, pixels))
+}
+
+/// The pixels `prerender` builds its handle from (width, height, straight RGBA),
+/// or None under the same conditions. Reads the icon from disk when it is a file.
+pub(crate) fn prerender_pixels(handle: &icon::Handle, size: u16) -> Option<Raw> {
     if handle.symbolic || size == 0 {
         return None;
     }
-    let (width, height, pixels) = match &handle.data {
-        icon::Data::Svg(svg) => raster_svg(svg, size)?,
-        icon::Data::Image(image) => raster_image(image, size)?,
-    };
-    Some(icon::from_raster_pixels(width, height, pixels))
+    match &handle.data {
+        icon::Data::Svg(svg) => raster_svg(svg, size),
+        icon::Data::Image(image) => raster_image(image, size),
+    }
 }
 
 /// Length the widget gives an icon of `native` px that fills `size` px
@@ -428,6 +434,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The `.desktop` files of the application folders and their subfolders, as the shell's index
+    /// looks for them.
+    fn desktop_files() -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for dir in fde::default_paths() {
+            let mut folders = vec![dir];
+            while let Some(folder) = folders.pop() {
+                let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+                for path in entries.flatten().map(|e| e.path()) {
+                    if path.is_dir() {
+                        folders.push(path);
+                    } else if path.extension().is_some_and(|e| e == "desktop") {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+        files
+    }
+
     /// Every installed app, as load_apps finds its icon. Run with
     /// `cargo test icon_raster -- --ignored --nocapture`.
     #[test]
@@ -436,7 +462,7 @@ mod tests {
         let locales = load::locales();
         let mut seen = std::collections::HashSet::new();
         let (mut kept, mut done, mut bad_total, mut worst_total) = (0, 0, 0, 0u8);
-        for path in fde::Iter::new(fde::default_paths()) {
+        for path in desktop_files() {
             let Ok(de) = desktop_entry::read(&path, &locales) else { continue };
             if !seen.insert(de.id().to_owned()) || de.hidden() || de.no_display() {
                 continue;

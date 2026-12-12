@@ -9,13 +9,16 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
 
+use crate::shared::debounce::{Debounced, Registry, locked};
+
 mod keep;
+mod reduce;
 mod panel;
 pub mod service;
 
@@ -23,6 +26,11 @@ pub use panel::{Action, ask, subscription};
 
 /// Kept at most, besides the pinned.
 const KEEP: usize = 15;
+/// The pictures of the whole history, pinned ones too, take this much disk at
+/// most: the oldest unpinned go first.
+pub const DISK_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Pinned at most: a pin past it is refused.
+pub const PINNED_MAX: usize = 50;
 /// What a card shows of a text, at most: laying out the whole of each (64 KB
 /// in all, once) took ~25 ms each time the panel came back.
 const PREVIEW_CHARS: usize = 200;
@@ -52,26 +60,42 @@ fn thumbnail_path(image: &Path) -> PathBuf {
     image.with_extension("thumb.png")
 }
 
-/// Makes a picture's thumbnail, unless there is one. Written aside and moved
-/// in place: an applet may be reading it meanwhile.
-fn make_thumbnail(image: &Path) {
-    let thumb = thumbnail_path(image);
-    if thumb.exists() {
-        return;
-    }
-    let Ok(picture) = image::open(image) else {
-        return;
-    };
+/// A picture's thumbnail, as PNG bytes: its height cut to `THUMB_HEIGHT`
+/// (never scaled up). None when it is not a picture the `image` crate reads.
+fn thumbnail_bytes(png: &[u8]) -> Option<Vec<u8>> {
+    let picture = image::load_from_memory(png).ok()?;
     let small = if picture.height() > THUMB_HEIGHT {
         picture.thumbnail(u32::MAX, THUMB_HEIGHT)
     } else {
         picture
     };
+    let mut bytes = Vec::new();
+    small.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).ok()?;
+    Some(bytes)
+}
+
+/// Writes a thumbnail aside and moves it in place: an applet may be reading
+/// it meanwhile.
+fn write_thumbnail(thumb: &Path, bytes: &[u8]) {
     let tmp = thumb.with_extension(format!("{}.tmp", std::process::id()));
-    if small.save_with_format(&tmp, image::ImageFormat::Png).is_ok() {
-        _ = std::fs::rename(&tmp, &thumb);
+    if std::fs::write(&tmp, bytes).is_ok() {
+        _ = std::fs::rename(&tmp, thumb);
     } else {
         _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Makes a picture's thumbnail, unless there is one.
+fn make_thumbnail(image: &Path) {
+    let thumb = thumbnail_path(image);
+    if thumb.exists() {
+        return;
+    }
+    let Ok(png) = std::fs::read(image) else {
+        return;
+    };
+    if let Some(bytes) = thumbnail_bytes(&png) {
+        write_thumbnail(&thumb, &bytes);
     }
 }
 
@@ -106,6 +130,28 @@ fn prune(entries: &mut Vec<Entry>) -> Vec<PathBuf> {
     dropped
 }
 
+/// The pictures past `max_bytes` on disk, counting those of all the entries
+/// (a file that is gone counts none): the oldest unpinned entry with a picture
+/// leaves, one at a time, until it fits. The pinned never leave on their own.
+/// The pictures of those left out, to remove.
+fn prune_disk(entries: &mut Vec<Entry>, max_bytes: u64) -> Vec<PathBuf> {
+    let size = |entry: &Entry| {
+        entry.image.as_ref().map_or(0, |image| std::fs::metadata(image).map_or(0, |meta| meta.len()))
+    };
+    let mut total: u64 = entries.iter().map(size).sum();
+    let mut dropped = Vec::new();
+    while total > max_bytes {
+        // Newest first: the last one is the oldest.
+        let Some(index) = entries.iter().rposition(|e| !e.pinned && e.image.is_some()) else {
+            break;
+        };
+        let entry = entries.remove(index);
+        total = total.saturating_sub(size(&entry));
+        dropped.extend(entry.image);
+    }
+    dropped
+}
+
 /// What a card shows of a text: its start, on one line.
 fn preview(text: &str) -> String {
     text.trim().chars().take(PREVIEW_CHARS).collect::<String>().replace('\n', " ⏎ ")
@@ -117,13 +163,84 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Held from a change's reading to its writing: the service's threads (the
-/// compositor's, the bus's) don't lose each other's changes.
-static WRITING: Mutex<()> = Mutex::new(());
+/// What the stores of one directory share in this process: the history in
+/// memory, and the thread that writes it down. Born with the first change,
+/// gone with the last store that holds it (its writes flushed then).
+struct Live {
+    /// Held from a change's reading to its writing: the service's threads (the
+    /// compositor's, the bus's) don't lose each other's changes.
+    changing: Mutex<Changing>,
+    entries: Debounced<Vec<Entry>>,
+}
 
-/// The history on disk, in a directory: one file and the pictures beside it.
+struct Changing {
+    /// The file was not a history and was put aside: the first change counts
+    /// as one, to write an empty history over it.
+    put_aside: bool,
+}
+
+static LIVE: Registry<Live> = Registry::new();
+
+impl Live {
+    /// The file is read here, once: what is in memory is the truth from now on.
+    fn open(dir: &Path) -> Live {
+        let (entries, invalid) = read_file(dir);
+        if invalid {
+            // Keep what could not be read, for the user to look at.
+            let (file, bad) = (file(dir), file(dir).with_extension("json.bad"));
+            if let Err(e) = std::fs::rename(&file, &bad) {
+                tracing::warn!("clipboard history {} not set aside: {e}", file.display());
+            }
+        }
+        let dir = dir.to_owned();
+        Live {
+            changing: Mutex::new(Changing { put_aside: invalid }),
+            entries: Debounced::new(entries, move |entries: &Vec<Entry>| save(&dir, entries)),
+        }
+    }
+}
+
+fn file(dir: &Path) -> PathBuf {
+    dir.join("clipboard.json")
+}
+
+/// The history, and whether the file is there but could not be read as
+/// one (then it is empty here, and must not be written over unseen).
+fn read_file(dir: &Path) -> (Vec<Entry>, bool) {
+    let path = file(dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), false),
+        Err(e) => {
+            tracing::warn!("clipboard history {} not read: {e}", path.display());
+            return (Vec::new(), false);
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(entries) => (entries, false),
+        Err(e) => {
+            tracing::warn!("clipboard history {} is not valid: {e}", path.display());
+            (Vec::new(), true)
+        }
+    }
+}
+
+/// Written to a file beside, then moved in place: an applet never reads half.
+fn save(dir: &Path, entries: &[Entry]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = file(dir);
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_vec(entries).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &path).inspect_err(|_| _ = std::fs::remove_file(&tmp))
+}
+
+/// The history in a directory: one file and the pictures beside it. The
+/// stores of one directory in a process share one history in memory (read
+/// from the file once), written down in groups.
 pub struct Store {
     dir: PathBuf,
+    live: Mutex<Option<Arc<Live>>>,
 }
 
 impl Store {
@@ -133,63 +250,45 @@ impl Store {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        Store { dir: state.join(crate::central::APP_ID) }
+        Store::in_dir(state.join(crate::central::APP_ID))
     }
 
     /// In the given directory, for the tests.
     #[cfg(test)]
     pub fn at(dir: PathBuf) -> Store {
-        Store { dir }
+        Store::in_dir(dir)
     }
 
-    fn file(&self) -> PathBuf {
-        self.dir.join("clipboard.json")
+    fn in_dir(dir: PathBuf) -> Store {
+        Store { dir, live: Mutex::new(None) }
     }
 
-    /// The history, and whether the file is there but could not be read as
-    /// one (then it is empty here, and must not be written over unseen).
-    fn read(&self) -> (Vec<Entry>, bool) {
-        let path = self.file();
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), false),
-            Err(e) => {
-                tracing::warn!("clipboard history {} not read: {e}", path.display());
-                return (Vec::new(), false);
-            }
-        };
-        match serde_json::from_slice(&bytes) {
-            Ok(entries) => (entries, false),
-            Err(e) => {
-                tracing::warn!("clipboard history {} is not valid: {e}", path.display());
-                (Vec::new(), true)
-            }
-        }
+    /// The state of this directory, started when there is none.
+    fn live(&self) -> Arc<Live> {
+        let mut mine = locked(&self.live);
+        mine.get_or_insert_with(|| LIVE.join(&self.dir, || Live::open(&self.dir))).clone()
     }
 
+    /// The history now: the one in memory when a store of this directory
+    /// changed it already, else what the file says (nothing is started
+    /// for reading).
     pub fn load(&self) -> Vec<Entry> {
-        self.read().0
+        LIVE.with_live(&self.dir, |live| live.entries.get()).unwrap_or_else(|| read_file(&self.dir).0)
     }
 
-    fn save(&self, entries: &[Entry]) {
-        if let Err(e) = std::fs::create_dir_all(&self.dir) {
-            tracing::warn!("clipboard directory {} not made: {e}", self.dir.display());
-            return;
-        }
-        let path = self.file();
-        let tmp = path.with_extension("json.tmp");
-        let json = match serde_json::to_vec(entries) {
-            Ok(json) => json,
-            Err(e) => {
-                tracing::warn!("clipboard history not serialized: {e}");
-                return;
-            }
-        };
-        if let Err(e) = std::fs::write(&tmp, json) {
-            tracing::warn!("clipboard history {} not written: {e}", tmp.display());
-        } else if let Err(e) = std::fs::rename(&tmp, &path) {
-            tracing::warn!("clipboard history {} not moved in place: {e}", path.display());
-            _ = std::fs::remove_file(&tmp);
+    /// `hook` is called after each write of the history to its file, on the
+    /// writer thread: for those who read the file from another process to
+    /// read it again. One hook per directory in the process: a new one
+    /// replaces the old one.
+    pub fn on_saved(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.live().entries.on_saved(hook);
+    }
+
+    /// Writes down now what is waiting to be.
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        if let Some(live) = locked(&self.live).as_ref() {
+            live.entries.flush();
         }
     }
 
@@ -217,32 +316,46 @@ impl Store {
         }
     }
 
-    /// Changes the saved history, as it is on disk now: another process may
-    /// have changed it. One change at a time, from reading to writing.
+    /// Changes the history in memory, and writes it down soon. One change at a
+    /// time, from reading to writing. The pictures of what the history lets
+    /// go are removed here, on the caller's thread.
     pub fn change(&self, f: impl FnOnce(&mut Vec<Entry>)) -> Vec<Entry> {
-        // A thread that panicked holding it left the file whole (it is moved
-        // in place at the end): going on is safe.
-        let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (mut entries, unreadable) = self.read();
-        if unreadable {
-            // Keep what could not be read, for the user to look at.
-            let (file, bad) = (self.file(), self.file().with_extension("json.bad"));
-            if let Err(e) = std::fs::rename(&file, &bad) {
-                tracing::warn!("clipboard history {} not set aside: {e}", file.display());
-            }
-        }
+        let live = self.live();
+        let mut changing = locked(&live.changing);
+        let before = live.entries.get();
+        let mut entries = before.clone();
         f(&mut entries);
         for image in prune(&mut entries) {
             self.remove_picture(&image);
         }
-        self.save(&entries);
+        for image in prune_disk(&mut entries, DISK_MAX_BYTES) {
+            self.remove_picture(&image);
+        }
+        if entries != before || std::mem::take(&mut changing.put_aside) {
+            live.entries.set(entries.clone());
+        }
         entries
     }
 
     /// Something just copied, at the top; the same text again only moves up.
     /// None when nothing was written down: blank or invalid text, a picture
-    /// that could not be saved.
+    /// that could not be saved. A picture's thumbnail is made here: for one
+    /// off the loop, see `record_picture`.
     pub fn record(&self, mime: &str, bytes: &[u8]) -> Option<Vec<Entry>> {
+        if mime == IMAGE_TYPE {
+            return self.record_picture(bytes, thumbnail_bytes(bytes).as_deref());
+        }
+        self.record_entry(mime, bytes, None)
+    }
+
+    /// A picture just copied, at the top, with its thumbnail already made
+    /// (`None`: it has none, and `tidy` makes it when it can): all that is
+    /// left to do is writing the bytes down, quick enough for the loop.
+    pub(crate) fn record_picture(&self, png: &[u8], thumbnail: Option<&[u8]>) -> Option<Vec<Entry>> {
+        self.record_entry(IMAGE_TYPE, png, thumbnail)
+    }
+
+    fn record_entry(&self, mime: &str, bytes: &[u8], thumbnail: Option<&[u8]>) -> Option<Vec<Entry>> {
         let mut recorded = false;
         let entries = self.change(|entries| {
             let mut id = now() * 1000 + (entries.len() as u64 % 1000);
@@ -256,10 +369,15 @@ impl Store {
                     return;
                 }
                 let path = pictures.join(format!("{id}.png"));
+                // The thumbnail first: the picture is the one that is shown
+                // once it exists, and the card decodes it whole until then.
+                if let Some(thumbnail) = thumbnail {
+                    write_thumbnail(&thumbnail_path(&path), thumbnail);
+                }
                 if std::fs::write(&path, bytes).is_err() {
+                    _ = std::fs::remove_file(thumbnail_path(&path));
                     return;
                 }
-                make_thumbnail(&path);
                 entry.image = Some(path);
             } else {
                 let Ok(text) = String::from_utf8(bytes.to_vec()) else {
@@ -297,8 +415,12 @@ impl Store {
 
     pub fn pin(&self, id: u64) -> Vec<Entry> {
         self.change(|entries| {
+            let pinned = entries.iter().filter(|e| e.pinned).count();
             if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
-                entry.pinned = !entry.pinned;
+                // Unpinning is always allowed; pinning past the cap is not.
+                if entry.pinned || pinned < PINNED_MAX {
+                    entry.pinned = !entry.pinned;
+                }
             }
         })
     }
@@ -337,6 +459,15 @@ impl Store {
             if let Some(image) = &entry.image {
                 self.thumbnail_of(image);
             }
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let live = self.live.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(live) = live {
+            LIVE.leave(&self.dir, live);
         }
     }
 }
@@ -537,6 +668,10 @@ mod tests {
         let entries = store.load();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].text.as_deref(), Some("x"));
+        // Written down in its turn, the history takes the place of the file.
+        store.flush();
+        let on_disk: Vec<Entry> = serde_json::from_slice(&std::fs::read(dir.join("clipboard.json")).unwrap()).unwrap();
+        assert_eq!(on_disk, entries);
     }
 
     #[test]
@@ -631,6 +766,77 @@ mod tests {
         let left = store.clear();
         assert_eq!(left.iter().map(|e| e.id).collect::<Vec<_>>(), [two]);
         assert_eq!(store.load(), left);
+
+        // And the file says the same, once it is written down.
+        store.flush();
+        let on_disk: Vec<Entry> = serde_json::from_slice(&std::fs::read(dir.join("clipboard.json")).unwrap()).unwrap();
+        assert_eq!(on_disk, left);
+    }
+
+    /// A text entry, pinned or not, with ids from `from`.
+    fn entries_of(from: u64, count: u64, pinned: bool) -> Vec<Entry> {
+        (from..from + count).map(|id| entry(id, pinned)).collect()
+    }
+
+    #[test]
+    fn pinned_entries_past_the_cap_are_refused() {
+        let store = Store::at(scratch("pin-cap"));
+        let mut all = entries_of(1, PINNED_MAX as u64, true);
+        all.push(entry(1000, false));
+        store.change(|e| *e = all);
+
+        // The 51st is refused: nothing changes.
+        let after = store.pin(1000);
+        assert!(!after.iter().find(|e| e.id == 1000).unwrap().pinned);
+        assert_eq!(after.iter().filter(|e| e.pinned).count(), PINNED_MAX);
+
+        // One unpinned makes room, and a pin that is already there toggles off.
+        store.pin(1);
+        assert!(store.pin(1000).iter().find(|e| e.id == 1000).unwrap().pinned);
+        assert!(!store.pin(1000).iter().find(|e| e.id == 1000).unwrap().pinned);
+    }
+
+    /// A picture entry whose file is `bytes` long, in the store's directory.
+    fn picture_entry(dir: &Path, id: u64, bytes: usize, pinned: bool) -> Entry {
+        let pictures = dir.join("clipboard");
+        std::fs::create_dir_all(&pictures).unwrap();
+        let path = pictures.join(format!("{id}.png"));
+        std::fs::write(&path, vec![0u8; bytes]).unwrap();
+        Entry { id, text: None, image: Some(path), pinned, time: 0 }
+    }
+
+    #[test]
+    fn images_past_the_disk_cap_drop_the_oldest_unpinned() {
+        let dir = scratch("disk-cap");
+        // Newest first: 5 (new), 4 (pinned), 3, 2 (gone: counts nothing), 1 (the oldest).
+        let mut entries = vec![
+            picture_entry(&dir, 5, 400, false),
+            picture_entry(&dir, 4, 400, true),
+            picture_entry(&dir, 3, 400, false),
+            picture_entry(&dir, 2, 400, false),
+            picture_entry(&dir, 1, 400, false),
+        ];
+        std::fs::remove_file(entries[3].image.as_ref().unwrap()).unwrap();
+        let store = Store::at(dir.clone());
+
+        // 1600 bytes on disk in all, and room for 1000: the oldest goes (1),
+        // then 2 which counts nothing and does not help, then 3; the pinned
+        // one stays however old.
+        let dropped = prune_disk(&mut entries, 1000);
+
+        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), [5, 4]);
+        assert_eq!(dropped.len(), 3);
+        for image in &dropped {
+            store.remove_picture(image);
+        }
+        assert!(entries.iter().all(|e| e.image.as_ref().unwrap().exists()));
+        assert!(!dir.join("clipboard").join("1.png").exists());
+        assert!(!dir.join("clipboard").join("3.png").exists());
+
+        // Within the cap nothing leaves, and the pinned alone never do.
+        assert!(prune_disk(&mut entries, 1000).is_empty());
+        assert!(prune_disk(&mut entries, 100).len() == 1);
+        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), [4]);
     }
 
     #[test]

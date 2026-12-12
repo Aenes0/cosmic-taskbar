@@ -1,8 +1,41 @@
 use super::*;
+use crate::shared::design::tokens as tok;
 
 /// The icons of the apps, for a folder to draw.
 pub(super) fn icons_of(apps: &[&AppEntry]) -> Vec<widget::icon::Handle> {
     apps.iter().map(|a| a.icon.clone()).collect()
+}
+
+/// Everything an app's tile in the grid is drawn from: the item's own data and the few things of the
+/// menu's state that change how it looks. The tile is made again only when this changes.
+#[derive(Hash)]
+struct TileKey<'a> {
+    id: &'a str,
+    name: &'a str,
+    /// How many characters of the name fit under the icon.
+    chars: usize,
+    icon: widget::icon::Handle,
+    /// Whether it can be dragged (to pin it).
+    draggable: bool,
+    /// It is the app being dragged: dimmed.
+    dim: bool,
+    /// A drop here would make a group with it.
+    ring: bool,
+    /// Some drag is on (the buttons do not take the press then).
+    dragging: bool,
+    palette: [u32; 48],
+}
+
+/// The palette as bits, which a `Hash` can take (the colors are floats).
+fn palette_key(p: Palette) -> [u32; 48] {
+    let colors = [p.bg, p.popup, p.border, p.hover, p.selected, p.card, p.folder, p.text, p.dim, p.footer, p.field, p.accent];
+    let mut key = [0u32; 48];
+    for (i, c) in colors.iter().enumerate() {
+        for (j, v) in [c.r, c.g, c.b, c.a].into_iter().enumerate() {
+            key[i * 4 + j] = v.to_bits();
+        }
+    }
+    key
 }
 
 impl StartMenu {
@@ -43,11 +76,29 @@ impl StartMenu {
         )
     }
 
-    /// An app as the grid has it: the icon, and the name under it.
+    /// An app as the grid has it: the icon, and the name under it. The grid is the long list of
+    /// the menu, so each tile is a `lazy`: it is drawn again only when its key (`TileKey`) changes,
+    /// not on every frame the menu is redrawn for.
     fn app_tile<'a>(&'a self, app: &'a AppEntry, draggable_tile: bool, p: Palette) -> Element<'a, Message> {
+        let key = TileKey {
+            id: &app.id,
+            name: &app.name,
+            chars: self.metrics.tile_chars,
+            icon: app.icon_at(px(36.0)),
+            draggable: draggable_tile,
+            dim: draggable_tile && matches!(dragged(&self.drag), Some(drag::Source::App(id)) if *id == app.id),
+            ring: self.on_app(app),
+            dragging: self.drag.is_active(),
+            palette: palette_key(p),
+        };
+        iced::widget::lazy(key, move |key| Self::tile_of(key, p)).into()
+    }
+
+    /// The tile of `key`, owning all it shows: it outlives the frame it was made in.
+    fn tile_of(key: &TileKey<'_>, p: Palette) -> Element<'static, Message> {
         let content = widget::column::with_children(vec![
-            widget::icon(app.icon_at(px(36.0))).size(px(36.0)).into(),
-            widget::text::caption(ellipsize(&app.name, self.metrics.tile_chars))
+            widget::icon(key.icon.clone()).size(px(36.0)).into(),
+            widget::text::caption(ellipsize(key.name, key.chars))
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
                 .wrapping(Wrapping::None)
@@ -56,21 +107,20 @@ impl StartMenu {
         .spacing(8)
         .align_x(Alignment::Center)
         .width(Length::Fill);
-        let id = scoped("all", &app.id);
+        let id = scoped("all", key.id);
         let tile = widget::mouse_area(
             draggable(
                 button::custom(content).padding([14, 0, 8, 0]).width(Length::Fill).class(flat_class(p, false)),
-                draggable_tile.then(|| drag::Source::App(app.id.clone())),
-                Message::Launch(app.id.clone()),
-                self.drag.is_active(),
+                key.draggable.then(|| drag::Source::App(key.id.to_owned())),
+                Message::Launch(key.id.to_owned()),
+                key.dragging,
             ),
         )
-        .on_right_press(Message::MenuFor(Target::App(app.id.clone()), id.clone()));
-        let dim = draggable_tile && matches!(dragged(&self.drag), Some(drag::Source::App(id)) if *id == app.id);
+        .on_right_press(Message::MenuFor(Target::App(key.id.to_owned()), id.clone()));
         let tile = iced::widget::stack(vec![
             tile.into(),
-            tile_overlay(dim, false, p),
-            group_ui::drop_ring(self.on_app(app), 8.0, p),
+            tile_overlay(key.dim, false, p),
+            group_ui::drop_ring(key.ring, 8.0, p),
         ]);
         widget::container(tile).width(Length::Fill).id(id).into()
     }
@@ -176,7 +226,7 @@ impl StartMenu {
             .padding([0, 5])
             .class(theme::Container::custom(move |_| widget::container::Style {
                 background: Some(Background::Color(p.accent)),
-                border: iced::Border { radius: 999.0.into(), ..Default::default() },
+                border: iced::Border { radius: tok::RADIUS_PILL.into(), ..Default::default() },
                 ..Default::default()
             }))
             .into()
@@ -220,7 +270,7 @@ impl StartMenu {
             .class(theme::Container::custom(move |_| widget::container::Style {
                 background: Some(Background::Color(p.card)),
                 border: iced::Border {
-                    radius: 8.0.into(),
+                    radius: tok::RADIUS_ITEM.into(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -293,7 +343,7 @@ impl StartMenu {
             .padding([1, 8])
             .class(theme::Container::custom(move |_| widget::container::Style {
                 background: Some(Background::Color(p.accent)),
-                border: iced::Border { radius: 999.0.into(), ..Default::default() },
+                border: iced::Border { radius: tok::RADIUS_PILL.into(), ..Default::default() },
                 ..Default::default()
             }))
             .into()
@@ -357,5 +407,55 @@ pub(super) fn ellipsize(text: &str, max: usize) -> String {
     } else {
         let cut: String = text.chars().take(max - 1).collect();
         format!("{}…", cut.trim_end())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{Hash, Hasher};
+
+    fn hash_of(key: &TileKey<'_>) -> u64 {
+        let mut hasher = std::hash::DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn key<'a>(id: &'a str, name: &'a str) -> TileKey<'a> {
+        TileKey {
+            id,
+            name,
+            chars: 12,
+            icon: icon::from_svg_bytes(Vec::new()),
+            draggable: true,
+            dim: false,
+            ring: false,
+            dragging: false,
+            palette: palette_key(palette(&cosmic::Theme::dark())),
+        }
+    }
+
+    #[test]
+    fn a_tile_with_the_same_data_has_the_same_key() {
+        assert_eq!(hash_of(&key("a", "App")), hash_of(&key("a", "App")));
+    }
+
+    #[test]
+    fn everything_that_changes_how_a_tile_looks_changes_its_key() {
+        let base = hash_of(&key("a", "App"));
+        assert_ne!(base, hash_of(&key("b", "App")));
+        assert_ne!(base, hash_of(&key("a", "Other")));
+        for change in [
+            |k: &mut TileKey<'_>| k.chars = 8,
+            |k: &mut TileKey<'_>| k.draggable = false,
+            |k: &mut TileKey<'_>| k.dim = true,
+            |k: &mut TileKey<'_>| k.ring = true,
+            |k: &mut TileKey<'_>| k.dragging = true,
+            |k: &mut TileKey<'_>| k.palette = palette_key(palette(&cosmic::Theme::light())),
+        ] {
+            let mut changed = key("a", "App");
+            change(&mut changed);
+            assert_ne!(base, hash_of(&changed));
+        }
     }
 }

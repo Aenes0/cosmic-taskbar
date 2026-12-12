@@ -33,6 +33,10 @@ const IFACE: &str = "org.freedesktop.Notifications";
 const ERR_SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
 const ERR_NAME_HAS_NO_OWNER: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
 
+/// Só em teste: o próximo envio da thread do cliente entra em pânico, como um defeito do cliente faria.
+#[cfg(test)]
+static PANIC_NEXT_DELIVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Tipos de erro locais (os de resposta usam o nome do erro D-Bus).
 const KIND_CONNECT: &str = "conexão";
 const KIND_SEND: &str = "envio";
@@ -281,7 +285,9 @@ struct Client {
 }
 
 impl Client {
-    async fn run(mut self, mut rx: UnboundedReceiver<Job>) {
+    /// Atende o canal até ele fechar. Pega o `rx` emprestado: se um pânico derrubar esta rodada, o
+    /// canal sobrevive e a thread recomeça com ele (`serve`).
+    async fn run(&mut self, rx: &mut UnboundedReceiver<Job>) {
         loop {
             let event = match self.live.as_mut() {
                 None => rx.recv().await.map_or(Event::Quit, Event::Job),
@@ -292,7 +298,11 @@ impl Client {
                 },
             };
             match event {
-                Event::Quit => return,
+                Event::Quit => {
+                    // A conexão cai aqui, dentro do runtime: o zbus precisa dele para se despedir.
+                    self.drop_connection();
+                    return;
+                }
                 Event::Job(job) => self.deliver(job).await,
                 Event::Reply(Some(Ok(msg))) => self.on_reply(&msg).await,
                 // Erro de leitura ou fim do stream: a conexão caiu; o próximo envio reconecta.
@@ -330,6 +340,10 @@ impl Client {
     /// Envia o `Notify` sem esperar a resposta (reconecta antes, se preciso). Cartão: fica em voo
     /// até a resposta; se não sair, vira o pendente.
     async fn deliver(&mut self, job: Job) {
+        #[cfg(test)]
+        if PANIC_NEXT_DELIVER.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("pânico injetado no cliente D-Bus");
+        }
         if self.live.is_none() {
             self.connect().await;
         }
@@ -397,6 +411,46 @@ impl Client {
     }
 }
 
+/// A thread do cliente: roda o cliente até o canal fechar. Um pânico nele (contido por `supervisor::contain`,
+/// que o gancho do processo respeita) é reportado e o cliente recomeça, sem conexão e com o mesmo canal:
+/// o próximo envio ainda é entregue (o aviso que estava em curso se perde). Cada pânico consome um aviso,
+/// então não há laço de reinícios sem trabalho.
+fn serve(mut client: Client, mut rx: UnboundedReceiver<Job>) {
+    loop {
+        let round = crate::shell::supervisor::contain(|| {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt.block_on(client.run(&mut rx)),
+                Err(e) => report(&client.shared, KIND_CONNECT, &format!("runtime do cliente D-Bus: {e}")),
+            }
+        });
+        match round {
+            // O canal fechou (o `Notifier` caiu) ou não havia runtime: fim normal.
+            Ok(()) => return,
+            Err(why) => {
+                report(&client.shared, KIND_CONNECT, &format!("o cliente D-Bus entrou em pânico e recomeça: {why}"));
+                discard_connection(&mut client);
+            }
+        }
+    }
+}
+
+/// Larga a conexão que um pânico deixou para trás, dentro de um runtime descartável (o zbus não se
+/// despede fora de um). O que falhar aqui é contido e vira só a perda da conexão velha.
+fn discard_connection(client: &mut Client) {
+    let outcome = crate::shell::supervisor::contain(|| {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            rt.block_on(async { client.drop_connection() });
+        }
+    });
+    if let Err(why) = outcome {
+        report(&client.shared, KIND_CONNECT, &format!("conexão velha do cliente D-Bus não foi largada: {why}"));
+    }
+    // Sem runtime ou com falha, a conexão velha não pode ser largada aqui: fica esquecida, não derruba.
+    if let Some(old) = client.live.take() {
+        std::mem::forget(old);
+    }
+}
+
 pub struct Notifier {
     tx: UnboundedSender<Job>,
     shared: SharedRef,
@@ -409,12 +463,7 @@ impl Notifier {
         let shared = SharedRef::default();
         let (tx, rx) = unbounded_channel();
         let client = Client { address, shared: shared.clone(), live: None };
-        let spawned = std::thread::Builder::new().name("logi-dbus".into()).spawn(move || {
-            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt.block_on(client.run(rx)),
-                Err(e) => report(&client.shared, KIND_CONNECT, &format!("runtime do cliente D-Bus: {e}")),
-            }
-        });
+        let spawned = std::thread::Builder::new().name("logi-dbus".into()).spawn(move || serve(client, rx));
         if let Err(e) = spawned {
             report(&shared, KIND_CONNECT, &format!("thread do cliente D-Bus: {e}"));
         }
@@ -820,6 +869,29 @@ mod tests {
             assert!(n.logged().is_empty(), "o sucesso não limpou o log: {:?}", n.logged());
             drop(bus);
             let _ = std::fs::remove_file(&socket);
+        }
+
+        /// Pânico no cliente (thread filha): é reportado, a thread volta a rodar e o envio seguinte chega.
+        #[test]
+        fn a_panic_in_the_client_is_reported_and_the_next_send_still_arrives() {
+            assert!(crate::shell::supervisor::survives_with_hook(
+                "logi::notify::tests::bus_tests::a_panic_in_the_client_is_reported_and_the_next_send_still_arrives",
+                || {
+                    let bus = PrivateBus::start();
+                    let rec = Recorder::start(&bus);
+                    let n = Notifier::new(Some(bus.address.clone()));
+                    PANIC_NEXT_DELIVER.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // Este envio derruba o cliente (o aviso se perde); ele é reportado e a thread volta.
+                    n.send(&message::lock(LockKey::Caps, true, &D));
+                    wait_until(|| n.logged().iter().any(|k| k == KIND_CONNECT));
+                    assert!(n.logged().iter().any(|k| k == KIND_CONNECT), "o pânico não foi reportado");
+                    assert!(!PANIC_NEXT_DELIVER.load(std::sync::atomic::Ordering::SeqCst), "o pânico não foi injetado");
+
+                    n.send(&message::lock(LockKey::Num, true, &D));
+                    let got = next_call(&rec.calls).expect("o envio depois do pânico não chegou");
+                    assert_eq!(got.summary, "Num Lock");
+                },
+            ));
         }
     }
 }

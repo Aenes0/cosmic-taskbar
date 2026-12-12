@@ -1,13 +1,22 @@
 use super::*;
+use crate::shell::{
+    client::{self, ClientEvent, ClientHandle},
+    proto::{AppletCmd, Client, Hello, PROTO_VERSION, StartAction},
+};
 
 /// The panel's button: four squares, as Windows has it. A click opens the
-/// menu, or closes it; a right click, the tools' menu (Win+X), by it.
+/// menu, or closes it; a right click, the tools' menu (Win+X), by it: commands to the shell, on
+/// its socket.
 pub struct StartButton {
     core: app::Core,
     popup: Option<window::Id>,
     power_open: bool,
     /// The taskbar's zoom under the pointer and hop on a click.
     zoom: crate::shared::button_zoom::ButtonZoom,
+    /// Who this applet says it is to the shell: the connection's key.
+    hello: Hello,
+    /// Sends commands to the shell, once the connection's task is running.
+    shell: Option<ClientHandle>,
 }
 
 #[derive(Clone, Debug)]
@@ -19,6 +28,8 @@ pub enum ButtonMessage {
     /// The pointer entered or left one of its surfaces.
     Pointer(window::Id, bool),
     ZoomTick,
+    /// What the shell connection says.
+    Shell(ClientEvent),
 }
 
 impl cosmic::Application for StartButton {
@@ -29,7 +40,15 @@ impl cosmic::Application for StartButton {
 
     fn init(mut core: app::Core, _flags: ()) -> (Self, app::Task<ButtonMessage>) {
         core.set_auto_blur(Default::default());
-        (Self { core, popup: None, power_open: false, zoom: Default::default() }, Task::none())
+        let hello = Hello {
+            version: PROTO_VERSION,
+            client: Client::Start,
+            output: core.applet.output_name.clone(),
+            pid: std::process::id(),
+            env: client::own_env(),
+        };
+        let button = Self { core, popup: None, power_open: false, zoom: Default::default(), hello, shell: None };
+        (button, Task::none())
     }
 
     fn core(&self) -> &app::Core {
@@ -48,23 +67,13 @@ impl cosmic::Application for StartButton {
         match message {
             ButtonMessage::Click => {
                 self.zoom.press();
-                // The menu running answers over D-Bus; else it starts.
-                std::thread::spawn(|| {
-                    if !toggle_running() {
-                        spawn_clean(&self_exe().to_string_lossy(), &["--menu"]);
-                    }
-                });
+                self.tell(StartAction::Toggle);
                 return self.close();
             }
             ButtonMessage::RightClick => {
                 self.zoom.press();
-                // Open the Win+X tools menu in the standalone Vulkan layer-shell
-                // host (`--tools`) instead of a cosmic-panel xdg_popup.
-                std::thread::spawn(|| {
-                    if !tools_running() {
-                        spawn_clean(&self_exe().to_string_lossy(), &["--tools"]);
-                    }
-                });
+                // The Win+X tools menu opens on the shell's layer surface, not in a popup of the panel.
+                self.tell(StartAction::Tools);
                 return self.close();
             }
             ButtonMessage::Tool(tool) => {
@@ -72,9 +81,17 @@ impl cosmic::Application for StartButton {
                     self.power_open = !self.power_open;
                     return Task::none();
                 }
-                tool.run();
+                // Search is the menu itself.
+                if matches!(tool, crate::start::tools::Tool::Search) {
+                    self.tell(StartAction::Toggle);
+                } else {
+                    tool.run();
+                }
                 return self.close();
             }
+            ButtonMessage::Shell(ClientEvent::Ready(handle)) => self.shell = Some(handle),
+            // The connection keeps itself up, and the commands wait in its outbox meanwhile.
+            ButtonMessage::Shell(_) => {}
             ButtonMessage::Closed(id) => {
                 if self.popup == Some(id) {
                     self.popup = None;
@@ -93,6 +110,7 @@ impl cosmic::Application for StartButton {
 
     fn subscription(&self) -> Subscription<ButtonMessage> {
         Subscription::batch([
+            client::subscription(self.hello.clone()).map(ButtonMessage::Shell),
             self.zoom.frames().map(|_| ButtonMessage::ZoomTick),
             crate::shared::button_zoom::ButtonZoom::pointer().map(|(id, entered)| ButtonMessage::Pointer(id, entered)),
         ])
@@ -110,7 +128,7 @@ impl cosmic::Application for StartButton {
                 .class(theme::Container::custom(|theme| widget::container::Style {
                     background: Some(Background::Color(theme.cosmic().accent_color().into())),
                     border: iced::Border {
-                        radius: 2.0.into(),
+                        radius: crate::shared::design::tokens::RADIUS_INDICATOR.into(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -152,6 +170,14 @@ impl cosmic::Application for StartButton {
 }
 
 impl StartButton {
+    /// A command for the menu, to the shell.
+    fn tell(&self, action: StartAction) {
+        match &self.shell {
+            Some(shell) => shell.send(AppletCmd::Start(action)),
+            None => tracing::warn!("the shell connection is not up yet: {action:?} dropped"),
+        }
+    }
+
     fn close(&mut self) -> app::Task<ButtonMessage> {
         match self.popup.take() {
             Some(id) => cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(id),

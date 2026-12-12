@@ -307,7 +307,7 @@ fn action_pill_style(accent_rgb: Option<[f32; 3]>) -> theme::Button {
         bg.a = if hovered { 0.36 } else { 0.22 };
         button::Style {
             background: Some(Background::Color(bg)),
-            border_radius: 8.0.into(),
+            border_radius: crate::shared::design::tokens::RADIUS_ITEM.into(),
             border_width: 1.0,
             border_color: Color { a: 0.55, ..base },
             text_color: Some(cosmic.background(theme.transparent).on.into()),
@@ -491,10 +491,9 @@ fn render_one<'a, M: Clone + 'static>(
         );
     }
 
-    // Thumbnail preview when `image-path` hint is present (e.g. Win+Shift+S screenshot)
-    if let Some(path) = n.image_path.as_deref()
-        && std::path::Path::new(path).is_file()
-    {
+    // Thumbnail preview when `image-path` hint is present (e.g. Win+Shift+S screenshot). The path
+    // is one that was found to be a file when the history was read, off the UI: the view never asks the disk.
+    if let Some(path) = n.image_path.as_deref() {
         let thumb_h = if cfg.format == NotifFormat::Compact { 100.0 } else { 150.0 };
         let img = widget::image(widget::image::Handle::from_path(path))
             .width(Length::Fill)
@@ -606,8 +605,8 @@ pub fn osd_view<'a, M: 'a>(pill: &'a OsdPill) -> Element<'a, M> {
     let icon_sym = osd_icon_name(&pill.icon);
     let tone_color = move |theme: &cosmic::Theme| -> Color {
         match tone.as_str() {
-            "atencao" => Color::from_rgb(0.98, 0.72, 0.22),
-            "critico" => Color::from_rgb(0.95, 0.32, 0.34),
+            "atencao" => crate::shared::design::tokens::TONE_WARNING,
+            "critico" => crate::shared::design::tokens::TONE_CRITICAL,
             _ => theme.cosmic().accent_color().into(),
         }
     };
@@ -632,12 +631,12 @@ pub fn osd_view<'a, M: 'a>(pill: &'a OsdPill) -> Element<'a, M> {
                         let c: Color = if lit {
                             theme.cosmic().accent_color().into()
                         } else {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                            crate::shared::design::tokens::PIP_UNLIT
                         };
                         widget::container::Style {
                             background: Some(Background::Color(c)),
                             border: iced::Border {
-                                radius: 4.5.into(),
+                                radius: crate::shared::design::tokens::RADIUS_PIP.into(),
                                 ..Default::default()
                             },
                             ..Default::default()
@@ -659,10 +658,10 @@ pub fn osd_view<'a, M: 'a>(pill: &'a OsdPill) -> Element<'a, M> {
             iced::widget::text::Style { color: Some(base), ..Default::default() }
         }
         fn style_warn(_: &cosmic::Theme) -> iced::widget::text::Style {
-            iced::widget::text::Style { color: Some(Color::from_rgb(0.98, 0.72, 0.22)), ..Default::default() }
+            iced::widget::text::Style { color: Some(crate::shared::design::tokens::TONE_WARNING), ..Default::default() }
         }
         fn style_crit(_: &cosmic::Theme) -> iced::widget::text::Style {
-            iced::widget::text::Style { color: Some(Color::from_rgb(0.95, 0.32, 0.34)), ..Default::default() }
+            iced::widget::text::Style { color: Some(crate::shared::design::tokens::TONE_CRITICAL), ..Default::default() }
         }
         fn style_accent(theme: &cosmic::Theme) -> iced::widget::text::Style {
             iced::widget::text::Style { color: Some(theme.cosmic().accent_color().into()), ..Default::default() }
@@ -699,19 +698,32 @@ pub fn osd_view<'a, M: 'a>(pill: &'a OsdPill) -> Element<'a, M> {
             text_color: Some(c.on.into()),
             icon_color: Some(tone_color(theme)),
             border: iced::Border {
-                radius: 21.0.into(),
+                radius: crate::shared::design::tokens::RADIUS_TOAST.into(),
                 width: 1.0,
                 color: border,
             },
-            shadow: iced::Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-                offset: iced::Vector::new(0.0, 8.0),
-                blur_radius: 16.0,
-            },
+            shadow: crate::shared::design::tokens::toast_shadow(),
             ..Default::default()
         }
     }))
     .into()
+}
+
+/// The longest side, in pixels, of a toast's picture: the toast's 368 logical pixels at scale 2, so
+/// the capture is never stretched (and blurred) in the box it is drawn in.
+pub const TOAST_IMAGE_SIDE: u32 = 736;
+
+/// A picture reduced to fit `TOAST_IMAGE_SIDE` (proportion kept, never enlarged), as
+/// `(width, height, RGBA)`. `None` when the bytes are not an image.
+pub fn thumbnail(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let picture = image::load_from_memory(bytes).ok()?;
+    let picture = if picture.width().max(picture.height()) > TOAST_IMAGE_SIDE {
+        picture.resize(TOAST_IMAGE_SIDE, TOAST_IMAGE_SIDE, image::imageops::FilterType::Triangle)
+    } else {
+        picture
+    };
+    let rgba = picture.into_rgba8();
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
 #[cfg(test)]
@@ -742,5 +754,34 @@ mod tests {
         assert_eq!(slide_offset(0.05, 0.0, NotifPosition::BottomRight), Vector::ZERO);
         assert!(slide_offset(0.0, 0.17, NotifPosition::BottomLeft).x < 0.0);
         assert!(slide_offset(0.0, 0.17, NotifPosition::TopCenter).y < 0.0);
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(width, height, image::Rgba([200, 30, 30, 255]))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn a_large_image_becomes_a_thumbnail() {
+        let (w, h, rgba) = thumbnail(&png(1024, 512)).expect("a PNG is an image");
+        assert_eq!((w, h), (TOAST_IMAGE_SIDE, TOAST_IMAGE_SIDE / 2));
+        assert_eq!((w, h), (736, 368));
+        assert_eq!(rgba.len(), 736 * 368 * 4);
+    }
+
+    #[test]
+    fn a_small_image_is_not_enlarged() {
+        let (w, h, rgba) = thumbnail(&png(300, 200)).expect("a PNG is an image");
+        assert_eq!((w, h), (300, 200));
+        assert_eq!(rgba.len(), 300 * 200 * 4);
+    }
+
+    #[test]
+    fn garbage_is_not_an_image() {
+        assert!(thumbnail(&[0x13, 0x37, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x42, 0x99]).is_none());
+        assert!(thumbnail(&[]).is_none());
     }
 }

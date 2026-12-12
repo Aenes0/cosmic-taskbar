@@ -1649,7 +1649,7 @@ impl cosmic::Application for ControlPanel {
                 let applying = Applying::Osd(Box::new(self.osd_config.clone()));
                 self.begin_busy("Reiniciando o OSD de Dispositivos...");
                 return Task::future(async move {
-                    let msg = data::restart_user_unit("logi-osd.service").await;
+                    let msg = data::restart_user_unit("cosmic-taskbar-shell.service").await;
                     let result = if legacy_kind(&msg) == ToastKind::Error { Err(msg) } else { Ok(msg) };
                     cosmic::action::app(Message::ApplyDone(applying, result))
                 });
@@ -2360,11 +2360,11 @@ mod tests {
         assert!(pending::osd_pending(&edited, &applied));
         let what = Applying::Osd(Box::new(edited.clone()));
 
-        let (toast, _) = settle_apply(&mut applied, &what, Err("Falha ao reiniciar logi-osd.service".into()));
+        let (toast, _) = settle_apply(&mut applied, &what, Err("Falha ao reiniciar cosmic-taskbar-shell.service".into()));
         assert_eq!(toast, ToastKind::Error);
         assert!(pending::osd_pending(&edited, &applied));
 
-        let (toast, text) = settle_apply(&mut applied, &what, Ok("Serviço logi-osd.service reiniciado.".into()));
+        let (toast, text) = settle_apply(&mut applied, &what, Ok("Serviço cosmic-taskbar-shell.service reiniciado.".into()));
         assert_eq!(toast, ToastKind::Success);
         assert!(text.contains("reiniciado"));
         assert!(!pending::osd_pending(&edited, &applied));

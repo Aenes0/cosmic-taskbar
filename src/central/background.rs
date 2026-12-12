@@ -329,6 +329,20 @@ impl Background {
         activate(id, &state.item, None)
     }
 
+    /// A scroll over the app's icon, passed on to it over D-Bus.
+    pub fn scroll(&self, id: usize, delta: i32) -> app::Task<Message> {
+        let Some(state) = self.items.get(&id) else {
+            return Task::none();
+        };
+        let proxy = state.item.item_proxy().clone();
+        Task::future(async move {
+            if let Err(why) = proxy.scroll(delta, "vertical").await {
+                tracing::debug!("Scroll failed for {id}: {why}");
+            }
+            cosmic::action::app(Message::None)
+        })
+    }
+
     /// The tokens asked for: to activate an app, or to click in its menu.
     pub fn token(&mut self, update: TokenUpdate) -> app::Task<Message> {
         match update {

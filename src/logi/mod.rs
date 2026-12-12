@@ -24,6 +24,7 @@ use crate::logi::config::Config;
 use crate::logi::devices::node::{FoundNode, Hotplug, LiveNodes, is_new_device, reinspect, spawn_node};
 use crate::logi::message::{Durations, LockKey, Pill};
 use crate::logi::notify::Notifier;
+use crate::shell::supervisor::Stop;
 
 /// Depuração (`--listar-nos`): quanto tempo imprimir os eventos dos nós.
 const LIST_NODES_FOR: Duration = Duration::from_secs(30);
@@ -33,15 +34,12 @@ const DEMO_NAME: &str = "MX Keys Mini";
 
 type BoxError = Box<dyn std::error::Error>;
 
-#[derive(Clone, Copy, PartialEq)]
-enum RunMode { Daemon, Demo }
-
 /// Serviço do OSD de Dispositivos (entrada, saída e periféricos; compatível com `logi-osd`):
 /// `args` são suas opções (`--demo`, `--listar-nos` ou nenhuma).
 pub fn run_service(args: &[String]) -> ExitCode {
     let result = match args.first().map(String::as_str) {
-        None => run(RunMode::Daemon),
-        Some("--demo") => run(RunMode::Demo),
+        None => run_supervised(Stop::default()).map_err(BoxError::from),
+        Some("--demo") => run_demo(),
         Some("--listar-nos") => list_nodes(LIST_NODES_FOR).map_err(BoxError::from),
         Some(other) => Err(format!("opção desconhecida: {other} (use --demo ou --listar-nos)").into()),
     };
@@ -65,66 +63,89 @@ pub struct State {
     debug: bool,
 }
 
-/// Repouso: nenhum timer armado; o loop dorme em `run(None)` até um evento de nó ou de hotplug
-/// (o cliente D-Bus dos avisos roda na thread dele).
-fn run(mode: RunMode) -> Result<(), BoxError> {
-    let cfg = config::load();
-    let mut event_loop: EventLoop<'static, State> = EventLoop::try_new()?;
-    let handle = event_loop.handle();
+/// Quanto o laço do serviço dorme, no máximo, antes de olhar o pedido de parada.
+const STOP_POLL: Duration = Duration::from_millis(500);
 
+/// O serviço sob supervisão do shell: roda até `stop` ser pedido (`Ok`); qualquer falha vira `Err`
+/// (o supervisor reinicia). Usa o barramento de sessão e o monitor udev de verdade.
+pub fn run_supervised(stop: Stop) -> Result<(), String> {
+    let source = Hotplug::new().map_err(|e| format!("monitor udev: {e}"))?;
+    serve(None, Some(source), &stop)
+}
+
+/// Núcleo do serviço. `notifier_address`: `None` = barramento de sessão. `source`: o monitor de
+/// hotplug e os nós já presentes; `None` = nenhum nó (testes, que não abrem `/dev/hidraw*`).
+///
+/// Repouso: nenhum timer armado; o loop acorda a cada `STOP_POLL` só para olhar `stop` (o cliente
+/// D-Bus dos avisos roda na thread dele).
+fn serve(notifier_address: Option<String>, source: Option<(Hotplug, Vec<FoundNode>)>, stop: &Stop) -> Result<(), String> {
+    let (mut event_loop, mut state) = setup(notifier_address)?;
+    if let Some((hotplug, found)) = source {
+        // A fonte do hotplug entra antes dos nós: um erro aqui não deixa thread `hidraw-*` viva
+        // (o reinício abriria o mesmo nó duas vezes).
+        event_loop
+            .handle()
+            .insert_source(Generic::new(hotplug, Interest::READ, Mode::Level), |_, hp, s: &mut State| {
+                for n in hp.drain() {
+                    s.start_node(n, false);
+                }
+                Ok(PostAction::Continue)
+            })
+            .map_err(|e| format!("hotplug: {}", e.error))?;
+        for n in found {
+            state.start_node(n, true);
+        }
+    }
+    while !stop.requested() {
+        event_loop.dispatch(Some(STOP_POLL), &mut state).map_err(|e| format!("laço de eventos: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Laço de eventos com o canal dos nós ligado, e o estado do serviço.
+fn setup(notifier_address: Option<String>) -> Result<(EventLoop<'static, State>, State), String> {
+    let cfg = config::load();
+    let event_loop: EventLoop<'static, State> = EventLoop::try_new().map_err(|e| format!("laço de eventos: {e}"))?;
     let (tx, rx) = channel::channel::<NodeEvent>();
-    handle
+    event_loop
+        .handle()
         .insert_source(rx, |ev, _, s: &mut State| {
             if let channel::Event::Msg(ev) = ev {
                 s.on_node_event(ev);
             }
         })
-        .map_err(|e| e.error)?;
-
-    let mut state = State {
+        .map_err(|e| format!("canal dos nós: {}", e.error))?;
+    let state = State {
         app: App::new(&cfg),
-        notifier: Notifier::new(None),
+        notifier: Notifier::new(notifier_address),
         cfg,
         live: LiveNodes::default(),
         tx,
         debug: std::env::var_os("LOGI_OSD_DEBUG").is_some_and(|v| v == "1"),
     };
+    Ok((event_loop, state))
+}
 
-    match mode {
-        RunMode::Daemon => {
-            let (hotplug, found) = Hotplug::new()?;
-            for n in found {
-                state.start_node(n, true);
+/// `--demo`: mostra uma pílula de cada linha da tabela e termina sozinho.
+fn run_demo() -> Result<(), BoxError> {
+    let (mut event_loop, mut state) = setup(None)?;
+    let pills = demo_pills(&Durations { normal: state.cfg.duration, critical: message::CRITICAL_DURATION });
+    let signal = event_loop.get_signal();
+    let mut next = 0;
+    event_loop
+        .handle()
+        .insert_source(Timer::immediate(), move |_, _, s: &mut State| match pills.get(next) {
+            Some(pill) => {
+                s.show(pill.clone(), Instant::now());
+                next += 1;
+                TimeoutAction::ToDuration(DEMO_STEP)
             }
-            handle
-                .insert_source(Generic::new(hotplug, Interest::READ, Mode::Level), |_, hp, s: &mut State| {
-                    for n in hp.drain() {
-                        s.start_node(n, false);
-                    }
-                    Ok(PostAction::Continue)
-                })
-                .map_err(|e| e.error)?;
-        }
-        RunMode::Demo => {
-            let pills = demo_pills(&Durations { normal: state.cfg.duration, critical: message::CRITICAL_DURATION });
-            let signal = event_loop.get_signal();
-            let mut next = 0;
-            handle
-                .insert_source(Timer::immediate(), move |_, _, s: &mut State| match pills.get(next) {
-                    Some(pill) => {
-                        s.show(pill.clone(), Instant::now());
-                        next += 1;
-                        TimeoutAction::ToDuration(DEMO_STEP)
-                    }
-                    None => {
-                        signal.stop();
-                        TimeoutAction::Drop
-                    }
-                })
-                .map_err(|e| e.error)?;
-        }
-    }
-
+            None => {
+                signal.stop();
+                TimeoutAction::Drop
+            }
+        })
+        .map_err(|e| e.error)?;
     event_loop.run(None, &mut state, |_| {})?;
     Ok(())
 }
@@ -250,6 +271,34 @@ fn list_start_node(n: FoundNode, live: &mut LiveNodes, initial_enumeration: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logi::test_bus::{PrivateBus, Recorder};
+
+    /// Um `Stop` já pedido, do jeito que o supervisor o entrega.
+    fn asked_stop() -> Stop {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = crate::shell::supervisor::spawn("logi-test", Default::default(), move |stop| {
+            tx.send(stop).ok();
+            Ok(())
+        });
+        let stop = rx.recv_timeout(Duration::from_secs(5)).expect("o serviço não foi iniciado");
+        handle.stop();
+        assert!(stop.requested());
+        stop
+    }
+
+    #[test]
+    fn the_daemon_leaves_when_asked() {
+        // Barramento privado e nenhum nó: o logi-osd real e o hidraw do usuário não entram no teste.
+        let bus = PrivateBus::start();
+        let _recorder = Recorder::start(&bus);
+        let stop = asked_stop();
+
+        let started = Instant::now();
+        let ended = serve(Some(bus.address.clone()), None, &stop);
+
+        assert_eq!(ended, Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(1), "demorou {:?} para sair", started.elapsed());
+    }
 
     #[test]
     fn demo_has_one_pill_per_copy_row() {

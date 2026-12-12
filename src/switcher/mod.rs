@@ -2,23 +2,23 @@
 
 //! Isolated Alt+Tab / Super+Tab window switcher (`io.github.Aenes0.CosmicSwitcher`).
 //!
-//! Runs as its own process (`cosmic-taskbar switcher`), connects directly to
-//! `cosmic-comp` over Wayland `layer-shell` on Vulkan GPU (`wgpu`), and owns
-//! its own D-Bus name so it never collides with system `cosmic-workspaces`.
+//! Runs as a part of the shell (`cosmic-taskbar shell`): it draws on a Wayland `layer-shell`
+//! surface on Vulkan GPU (`wgpu`) and takes its windows, thumbnails and apps from the shell's
+//! shared state (`shell::state`); it has no Wayland connection of its own. It owns its own D-Bus
+//! name so it never collides with system `cosmic-workspaces`.
 
 mod icons;
-mod service;
+pub(crate) mod service;
 mod state;
 mod view;
-mod wayland;
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cosmic::{
     Element, Task, app,
-    cctk::sctk::reexports::{calloop, client::protocol::wl_output::WlOutput},
+    cctk::sctk::reexports::client::protocol::wl_output::WlOutput,
     iced::{
         self, Limits, Subscription, event,
         keyboard,
@@ -35,6 +35,11 @@ use cosmic::{
 };
 
 use crate::shared::preview_card::Picture;
+use crate::shell::capture::ThumbStore;
+use crate::shell::part::{Part, Timer};
+use crate::shell::proto::SwitcherAction;
+use crate::shell::state as shell_state;
+use crate::shell::windows::{Cmd, Snapshot, Win};
 
 use icons::IconResolver;
 use service::DbusEvent;
@@ -42,50 +47,20 @@ use state::{
     CycleSource, GRID_GAP, GridSpec, HEADER_H, HELD_CHECK_MS, KeyAction, LABEL_H, Mru, Outcome,
     PANEL_DELAY_MS, PANEL_PADDING, SwitcherState, key_action, layout, output_named, should_dedup,
 };
-use wayland::{CAPTURE_ACTIVE, WaylandCmd, WaylandEvent, WinInfo};
 
 pub const APP_ID: &str = "io.github.Aenes0.CosmicSwitcher";
 
 /// Safety net so an Alt+Tab grab can never remain stuck if a modifier release is missed.
 const SWITCHER_SAFETY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Entry point for `cosmic-taskbar switcher` / `--switcher`.
-pub fn run() -> cosmic::iced::Result {
-    // Resident service: two tokio workers are plenty.
-    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
-        // SAFETY: called before any threads start.
-        unsafe { std::env::set_var("TOKIO_WORKER_THREADS", "2") };
-    }
-    crate::shared::logging::init(
-        "warn,cosmic_taskbar=info,usvg=error",
-        &["cosmic::applet", "iced_core::clipboard", "cosmic_config", "sctk"],
-    );
-    let _ = tracing_log::LogTracer::init();
-
-    let args: Vec<String> = std::env::args().skip(2).collect();
-    if service::forward_cli(&args) {
-        return Ok(());
-    }
-
-    // Do NOT override ICED_BACKEND: switcher connects directly to cosmic-comp
-    // via layer-shell and renders on Vulkan GPU (`wgpu`).
-    crate::shared::journal::own_output("cosmic-switcher");
-
-    let settings = cosmic::app::Settings::default()
-        .no_main_window(true)
-        .exit_on_close(false)
-        .transparent(true);
-    cosmic::app::run::<SwitcherApp>(settings, ())
-}
-
 #[derive(Clone, Debug)]
 pub enum Msg {
     Dbus(DbusEvent),
-    Wayland(WaylandEvent),
     Output(String, WlOutput, f32, f32),
     OutputGone(WlOutput),
-    KeyAction(KeyAction, bool),
-    ModifiersChanged { alt: bool, logo: bool },
+    /// A key on a surface (`window`): only this part's own are its business when hosted.
+    KeyAction(window::Id, KeyAction, bool),
+    ModifiersChanged { window: window::Id, alt: bool, logo: bool },
     OnScroll(ScrollDelta),
     ShowPanel(u64),
     HeldCheck(u64),
@@ -111,8 +86,7 @@ pub struct SwitcherApp {
     outputs: Vec<Output>,
     surface: Option<window::Id>,
     active_output: Option<String>,
-    wayland_tx: Option<calloop::channel::Sender<WaylandCmd>>,
-    pub(crate) windows: HashMap<String, WinInfo>,
+    pub(crate) windows: HashMap<String, Win>,
     window_order: Vec<String>,
     mru: Mru<String>,
     pub(crate) switcher: Option<SwitcherState<String>>,
@@ -121,9 +95,100 @@ pub struct SwitcherApp {
     pub(crate) thumbs: HashMap<String, Picture>,
     pub(crate) icons: IconResolver,
     pub(crate) hovered: Option<String>,
+    /// Hosted by the shell: its bus and its beat are the shell's, and only events on its own
+    /// surface count. Alone (the old process), as it always was.
+    in_shell: bool,
+}
+
+/// The core as this part sets it up: a transparent fullscreen overlay never auto-blurs the
+/// entire desktop.
+fn tuned(mut core: app::Core) -> app::Core {
+    core.set_auto_blur(Default::default());
+    core
 }
 
 impl SwitcherApp {
+    fn build(core: app::Core, in_shell: bool) -> Self {
+        Self {
+            core: tuned(core),
+            outputs: Vec::new(),
+            surface: None,
+            active_output: None,
+            windows: HashMap::new(),
+            window_order: Vec::new(),
+            mru: Mru::new(),
+            switcher: None,
+            gen_id: 0,
+            last_cycle: None,
+            thumbs: HashMap::new(),
+            icons: IconResolver::new(),
+            hovered: None,
+            in_shell,
+        }
+    }
+
+    /// The switcher with nothing shown and no I/O, for tests.
+    #[cfg(test)]
+    fn idle_for_test() -> Self {
+        Self::build(app::Core::default(), true)
+    }
+
+    /// The periodic wake-ups the switcher needs right now; `subscription()` builds its time
+    /// subscriptions from this list and from nothing else. The switcher has no animation and
+    /// nothing to refresh on a clock, so hosted it asks for none: the beat is the shell's.
+    /// Alone (the old process, `run`), it still tells systemd it is alive, as the watchdog.
+    pub fn timers(&self) -> Vec<Timer> {
+        if !self.in_shell && service::watchdog_period().is_some() {
+            vec![Timer::Watchdog]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The switcher as a part of the shell: its bus is served on the shell's connection and
+    /// the shell tells systemd.
+    pub fn hosted(core: app::Core) -> Self {
+        Self::build(core, true)
+    }
+
+    /// What is asked of the switcher on the shell's socket: the same as on its bus.
+    pub fn act(&mut self, action: SwitcherAction) -> app::Task<Msg> {
+        self.on_dbus(match action {
+            SwitcherAction::Show { reverse, output } => DbusEvent::ShowSwitcherOn { reverse, output },
+            SwitcherAction::Overview { output } => DbusEvent::ShowOverviewOn { output },
+            SwitcherAction::Cycle(delta) => DbusEvent::Cycle { delta },
+            SwitcherAction::Release => DbusEvent::Release,
+            SwitcherAction::Hide => DbusEvent::Hide,
+        })
+    }
+
+    /// What the bus (or the shell's socket, by `act`) asks.
+    fn on_dbus(&mut self, event: DbusEvent) -> app::Task<Msg> {
+        match event {
+            DbusEvent::ShowSwitcher { reverse } => self.open_switcher(reverse, "", false),
+            DbusEvent::ShowSwitcherOn { reverse, output } => {
+                self.open_switcher(reverse, &output, false)
+            }
+            DbusEvent::ShowOverviewOn { output } => self.open_switcher(false, &output, true),
+            DbusEvent::Cycle { delta } => self.cycle(delta, CycleSource::Dbus),
+            DbusEvent::Release => self.confirm(),
+            DbusEvent::Hide => self.hide(),
+            // The shell tells systemd when hosted.
+            DbusEvent::Ready => {
+                if !self.in_shell {
+                    service::sd_ready();
+                }
+                Task::none()
+            }
+            // Another host took the name: there is nothing left to do here, and ending the
+            // process is never ours to do (alone or hosted, it is the shell's to go on).
+            DbusEvent::Quit => {
+                tracing::warn!("the switcher's bus name was taken by another process");
+                Task::none()
+            }
+        }
+    }
+
     /// Available inner width and height for the grid on the active output.
     pub(crate) fn switcher_avail(&self) -> (f32, f32) {
         let (out_w, out_h) = self
@@ -201,11 +266,10 @@ impl SwitcherApp {
         self.icons
             .ensure_all(self.windows.values().map(|w| w.app_id.as_str()));
 
-        // Start live thumbnail captures right away so they are ready when the panel shows.
-        CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
-        if let Some(tx) = &self.wayland_tx {
-            let _ = tx.send(WaylandCmd::Capture(ordered));
-        }
+        // What the shell already holds of these windows shows at once; the captures asked for
+        // now are ready when the panel shows.
+        self.thumbs = stored_thumbs(&shell_state::get().thumbs, &ordered);
+        self.start_captures(&ordered);
 
         let (out_name, iced_output) = self.resolve_output(requested_output);
         self.active_output = out_name;
@@ -291,17 +355,37 @@ impl SwitcherApp {
 
     fn activate_window(&mut self, id: String) {
         self.mru.touch(id.clone());
-        if let Some(tx) = &self.wayland_tx {
-            let _ = tx.send(WaylandCmd::Activate(id));
+        send_to_windows(Cmd::Activate(id));
+    }
+
+    /// Tells the shell's scheduler which windows show, and asks for the captures it says are due.
+    fn start_captures(&self, shown: &[String]) {
+        let shared = shell_state::get();
+        let due = shared
+            .capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .show(shown, Instant::now());
+        if !due.is_empty() {
+            send_to_windows(Cmd::Capture(due));
         }
     }
 
     fn hide(&mut self) -> app::Task<Msg> {
+        // The scheduler is shared with the taskbar's preview: only a switcher that was open
+        // may tell it that nothing shows.
+        let was_open = self.switcher.is_some() || self.surface.is_some();
         self.switcher = None;
         self.active_output = None;
         self.hovered = None;
         self.last_cycle = None;
-        CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+        if was_open {
+            shell_state::get()
+                .capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hide();
+        }
         self.thumbs.clear();
 
         let Some(id) = self.surface.take() else {
@@ -313,7 +397,9 @@ impl SwitcherApp {
         Task::batch([destroy_layer_surface(id), trim])
     }
 
-    fn update_windows(&mut self, list: Vec<WinInfo>) {
+    // Used once the shell calls `Part::windows_changed`.
+    #[allow(dead_code)]
+    fn update_windows(&mut self, list: &[Win]) {
         let prev_active: HashMap<String, bool> = self
             .windows
             .iter()
@@ -329,7 +415,7 @@ impl SwitcherApp {
                 self.mru.touch(win.id.clone());
             }
             present_ids.push(win.id.clone());
-            next_map.insert(win.id.clone(), win);
+            next_map.insert(win.id.clone(), win.clone());
         }
 
         // Remove closed windows from MRU, active switcher session, and thumbnail cache.
@@ -369,28 +455,8 @@ impl cosmic::Application for SwitcherApp {
     type Flags = ();
     const APP_ID: &'static str = APP_ID;
 
-    fn init(mut core: app::Core, _flags: ()) -> (Self, app::Task<Msg>) {
-        // Transparent fullscreen overlay: never auto-blur the entire desktop.
-        core.set_auto_blur(Default::default());
-        (
-            Self {
-                core,
-                outputs: Vec::new(),
-                surface: None,
-                active_output: None,
-                wayland_tx: None,
-                windows: HashMap::new(),
-                window_order: Vec::new(),
-                mru: Mru::new(),
-                switcher: None,
-                gen_id: 0,
-                last_cycle: None,
-                thumbs: HashMap::new(),
-                icons: IconResolver::new(),
-                hovered: None,
-            },
-            Task::none(),
-        )
+    fn init(core: app::Core, _flags: ()) -> (Self, app::Task<Msg>) {
+        (Self::build(core, false), Task::none())
     }
 
     fn core(&self) -> &app::Core {
@@ -407,40 +473,7 @@ impl cosmic::Application for SwitcherApp {
 
     fn update(&mut self, message: Msg) -> app::Task<Msg> {
         match message {
-            Msg::Dbus(evt) => match evt {
-                DbusEvent::ShowSwitcher { reverse } => {
-                    return self.open_switcher(reverse, "", false);
-                }
-                DbusEvent::ShowSwitcherOn { reverse, output } => {
-                    return self.open_switcher(reverse, &output, false);
-                }
-                DbusEvent::ShowOverviewOn { output } => {
-                    return self.open_switcher(false, &output, true);
-                }
-                DbusEvent::Cycle { delta } => {
-                    return self.cycle(delta, CycleSource::Dbus);
-                }
-                DbusEvent::Release => return self.confirm(),
-                DbusEvent::Hide => return self.hide(),
-                DbusEvent::Ready => service::sd_ready(),
-                DbusEvent::Quit => std::process::exit(0),
-            },
-            Msg::Wayland(evt) => match evt {
-                WaylandEvent::Ready(tx) => self.wayland_tx = Some(tx),
-                WaylandEvent::Windows(list) => self.update_windows(list),
-                WaylandEvent::Thumb(id, picture) => {
-                    if self.switcher.is_some() {
-                        match picture {
-                            Some(pic) => {
-                                self.thumbs.insert(id, pic);
-                            }
-                            None => {
-                                self.thumbs.remove(&id);
-                            }
-                        }
-                    }
-                }
-            },
+            Msg::Dbus(evt) => return self.on_dbus(evt),
             Msg::Output(name, handle, width, height) => {
                 match self.outputs.iter_mut().find(|o| o.handle == handle) {
                     Some(existing) => {
@@ -463,7 +496,10 @@ impl cosmic::Application for SwitcherApp {
             Msg::OutputGone(handle) => {
                 self.outputs.retain(|o| o.handle != handle);
             }
-            Msg::KeyAction(action, modifier_held) => {
+            Msg::KeyAction(window, action, modifier_held) => {
+                if self.in_shell && !self.owns(window) {
+                    return Task::none();
+                }
                 if self.switcher.is_none() {
                     return Task::none();
                 }
@@ -482,7 +518,10 @@ impl cosmic::Application for SwitcherApp {
                     }
                 }
             }
-            Msg::ModifiersChanged { alt, logo } => {
+            Msg::ModifiersChanged { window, alt, logo } => {
+                if self.in_shell && !self.owns(window) {
+                    return Task::none();
+                }
                 if (alt || logo) && let Some(state) = self.switcher.as_mut() {
                     state.note_modifier_held();
                 }
@@ -544,13 +583,16 @@ impl cosmic::Application for SwitcherApp {
                 return self.hide();
             }
             Msg::CloseWindow(id) => {
-                if let Some(tx) = &self.wayland_tx {
-                    let _ = tx.send(WaylandCmd::Close(id));
-                }
+                send_to_windows(Cmd::Close(id));
             }
             Msg::Hover(id) => self.hovered = id,
             Msg::Cancel => return self.hide(),
-            Msg::Beat => service::sd_beat(),
+            Msg::Beat => {
+                // Hosted, the shell's own beat says it all.
+                if !self.in_shell {
+                    service::sd_beat();
+                }
+            }
             Msg::Trim => {
                 if self.surface.is_none() {
                     // SAFETY: hands freed thumbnail memory back to the OS.
@@ -564,8 +606,7 @@ impl cosmic::Application for SwitcherApp {
 
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
-            service::subscription().map(Msg::Dbus),
-            wayland::subscription().map(Msg::Wayland),
+            service::subscription(self.in_shell).map(Msg::Dbus),
             event::listen_with(|evt, _, _| {
                 use iced::event::wayland::{Event as Wayland, OutputEvent};
                 match evt {
@@ -591,18 +632,27 @@ impl cosmic::Application for SwitcherApp {
             }),
         ];
 
-        if let Some(period) = service::watchdog_period() {
-            subs.push(iced::time::every(period).map(|_| Msg::Beat));
+        for timer in self.timers() {
+            match timer {
+                Timer::Watchdog => {
+                    if let Some(period) = service::watchdog_period() {
+                        subs.push(iced::time::every(period).map(|_| Msg::Beat));
+                    }
+                }
+                // The switcher never asks for these.
+                Timer::Animation | Timer::PreviewRefresh | Timer::ToastExpiry | Timer::Clock => {}
+            }
         }
 
         if self.surface.is_some() {
-            subs.push(event::listen_with(|evt, _, _| match evt {
+            subs.push(event::listen_with(|evt, _, window| match evt {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key, modifiers, ..
                 }) => key_action(&key, modifiers)
-                    .map(|act| Msg::KeyAction(act, modifiers.alt() || modifiers.logo())),
+                    .map(|act| Msg::KeyAction(window, act, modifiers.alt() || modifiers.logo())),
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                     Some(Msg::ModifiersChanged {
+                        window,
                         alt: modifiers.alt(),
                         logo: modifiers.logo(),
                     })
@@ -627,5 +677,84 @@ impl cosmic::Application for SwitcherApp {
 
     fn on_close_requested(&self, id: window::Id) -> Option<Msg> {
         (self.surface == Some(id)).then_some(Msg::Cancel)
+    }
+}
+
+impl Part for SwitcherApp {
+    fn owns(&self, id: window::Id) -> bool {
+        crate::shell::part::owns_any(&[self.surface], id)
+    }
+
+    fn adopt_core(&mut self, core: &app::Core) {
+        self.core = tuned(core.clone());
+    }
+
+    fn windows_changed(&mut self, snapshot: &Arc<Snapshot>) -> app::Task<Msg> {
+        self.update_windows(&snapshot.windows);
+        Task::none()
+    }
+
+    fn thumb_changed(&mut self, window: &str) -> app::Task<Msg> {
+        if self.switcher.is_some() {
+            let picture = shell_state::get()
+                .thumbs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(window)
+                .cloned();
+            match picture {
+                Some(picture) => {
+                    self.thumbs.insert(window.to_owned(), picture);
+                }
+                None => {
+                    self.thumbs.remove(window);
+                }
+            }
+        }
+        Task::none()
+    }
+}
+
+/// Sends a command to the shell's window service; `false` from it means it is between restarts.
+fn send_to_windows(cmd: Cmd) {
+    if !shell_state::get().win_cmds.send(cmd) {
+        tracing::warn!("switcher: the window service is not running, command dropped");
+    }
+}
+
+/// What the picture store holds of `ids`.
+fn stored_thumbs(
+    store: &std::sync::RwLock<ThumbStore>,
+    ids: &[String],
+) -> HashMap<String, Picture> {
+    let store = store.read().unwrap_or_else(|e| e.into_inner());
+    ids.iter()
+        .filter_map(|id| store.get(id).map(|picture| (id.clone(), picture.clone())))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::RwLock;
+
+    use super::*;
+
+    #[test]
+    fn with_nothing_shown_the_switcher_asks_for_no_timer() {
+        assert!(SwitcherApp::idle_for_test().timers().is_empty());
+    }
+
+    #[test]
+    fn stored_thumbs_has_only_the_pictures_the_store_holds_of_those_windows() {
+        let store = RwLock::new(ThumbStore::new());
+        {
+            let mut store = store.write().unwrap();
+            assert!(store.put("a", 1, 1, vec![1, 2, 3, 4]));
+            assert!(store.put("other", 1, 1, vec![5, 6, 7, 8]));
+        }
+        let ids = vec!["a".to_owned(), "b".to_owned()];
+        let found = stored_thumbs(&store, &ids);
+        assert_eq!(found.len(), 1);
+        assert!(found.contains_key("a"));
     }
 }

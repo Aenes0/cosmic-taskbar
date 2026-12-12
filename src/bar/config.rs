@@ -49,9 +49,4 @@ impl AppListConfig {
             let _ = self.write_entry(config);
         }
     }
-
-    pub fn update_pinned(&mut self, favorites: Vec<String>, config: &Config) {
-        self.favorites = favorites;
-        let _ = self.write_entry(config);
-    }
 }

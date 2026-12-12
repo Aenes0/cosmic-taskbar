@@ -1,0 +1,11 @@
+{
+    "cpu": "full",
+    "network": "minimal",
+    "energy": "compact",
+    "memory": "full",
+    "processes": "full",
+    "disks": "compact",
+    "sensors": "compact",
+    "system": "full",
+    "gpu": "compact",
+}

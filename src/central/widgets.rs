@@ -106,8 +106,8 @@ pub fn readable(on: impl Into<Color>, background: impl Into<Color>) -> Color {
     if contrast(on, background) >= 3.0 {
         return on;
     }
-    let dark = Color::from_rgb(0.08, 0.08, 0.08);
-    let light = Color::from_rgb(0.97, 0.97, 0.97);
+    let dark = crate::shared::design::tokens::INK_DARK;
+    let light = crate::shared::design::tokens::INK_LIGHT;
     if contrast(dark, background) >= contrast(light, background) {
         dark
     } else {

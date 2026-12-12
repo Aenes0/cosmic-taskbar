@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::design::tokens as tok;
 
 /// A search result.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,7 +291,7 @@ impl StartMenu {
     pub(super) fn search_bar(&self, p: Palette) -> Element<'_, Message> {
         let style = move |focused: bool| widget::text_input::Appearance {
             background: Background::Color(p.field),
-            border_radius: 18.0.into(),
+            border_radius: tok::RADIUS_FIELD.into(),
             border_offset: None,
             border_width: 1.0,
             border_color: if focused { p.accent } else { p.border },
@@ -504,7 +505,7 @@ impl StartMenu {
             .class(theme::Container::custom(move |_| widget::container::Style {
                 background: Some(Background::Color(p.card)),
                 border: iced::Border {
-                    radius: 8.0.into(),
+                    radius: tok::RADIUS_ITEM.into(),
                     width: 1.0,
                     color: p.border,
                 },

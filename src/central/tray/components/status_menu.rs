@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use cosmic::{
-    Application,
     applet::{menu_button, token::subscription::TokenRequest},
     cctk::sctk::reexports::calloop,
     iced,
@@ -122,7 +121,7 @@ impl State {
             Msg::Click(id, is_submenu) => {
                 if let Some(token_tx) = token_tx {
                     _ = token_tx.send(TokenRequest {
-                        app_id: super::app::App::APP_ID.to_string(),
+                        app_id: crate::central::tray::APP_ID.to_string(),
                         exec: menu_id.to_string(),
                     });
                 }

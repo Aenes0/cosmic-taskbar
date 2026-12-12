@@ -6,10 +6,7 @@ impl StartMenu {
     /// Saves the size asked for (never the clamped one), unless it came from the env.
     fn save_pref(&self) {
         let (width, height) = resize::stored_pair(self.menu_pref);
-        let Some(config) = config() else { return };
-        if let Err(err) = config.set("menu_size", (width, height)) {
-            tracing::warn!("could not save the menu size: {err}");
-        }
+        self.prefs.menu_size((width, height));
     }
 }
 
@@ -138,5 +135,18 @@ impl StartMenu {
                 .on_release(Message::ResizeEnd(id))
                 .into(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_size_asked_for_is_kept_in_memory_for_the_writer() {
+        let mut menu = StartMenu::idle_for_test();
+        menu.menu_pref = Some(iced::Size::new(900.0, 700.0));
+        menu.save_pref();
+        assert_eq!(menu.prefs.current().menu_size, Some((900, 700)));
     }
 }

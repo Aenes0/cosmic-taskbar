@@ -1,0 +1,29 @@
+previa n=0 p95_ms=-
+menu n=0 p95_ms=-
+iniciar n=0 p95_ms=-
+clique n=0 p95_ms=-
+perdidos=0
+carga: ligada por 600s (32 lacos de CPU, nice -8 na metade; 16384 MiB de memoria). Parar: scripts/carga.sh stop
+medir-latencia: DP-1: previa x100
+medir-latencia: DP-1: menu x100
+medir-latencia: DP-1: iniciar x100
+medir-latencia: DP-1: clique x100
+medir-latencia: HDMI-A-1: previa x100
+medir-latencia: HDMI-A-1: menu x100
+medir-latencia: HDMI-A-1: iniciar x100
+medir-latencia: HDMI-A-1: clique x100
+metas não atingidas: iniciar, clique
+previa n=200 p95_ms=2
+menu n=200 p95_ms=9
+iniciar n=98 p95_ms=179
+clique n=0 p95_ms=-
+perdidos=0
+medir-latencia: amostras validas previa 200/200
+medir-latencia: amostras validas menu 200/200
+medir-latencia: amostras validas iniciar 98/200
+medir-latencia: amostras validas clique 0/200
+medir-latencia: medicao INVALIDA: menos de 90% de amostras validas em: iniciar 98/200 clique 0/200
+rc=4
+NRestarts=0
+carga-cpu: inactive
+carga-mem: inactive

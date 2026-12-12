@@ -546,34 +546,10 @@ const OWN_SYMBOLS: &[(&str, &[u8])] = &[
 /// A symbolic icon by name. COSMIC's icon theme lacks some GNOME names, like
 /// the power profiles'; those come from Adwaita's files.
 pub fn icon(name: &str) -> widget::icon::Handle {
-    use std::{collections::HashMap, path::PathBuf, sync::Mutex};
     if let Some((_, svg)) = OWN_SYMBOLS.iter().find(|(own, _)| *own == name) {
         return widget::icon::from_svg_bytes(*svg).symbolic(true);
     }
-    static FOUND: Mutex<Option<HashMap<String, Option<PathBuf>>>> = Mutex::new(None);
-
-    // The system's icons, and in a Flatpak sandbox where it shows them.
-    let find = |theme: &str| {
-        ["/usr/share/icons", "/run/host/share/icons", "/app/share/icons"]
-            .iter()
-            .map(|root| PathBuf::from(root).join(theme))
-            .find_map(|dir| {
-                ["scalable", "symbolic"].iter().find_map(|kind| {
-                    std::fs::read_dir(dir.join(kind)).ok()?.flatten().find_map(|context| {
-                        let file = context.path().join(format!("{name}.svg"));
-                        file.exists().then_some(file)
-                    })
-                })
-            })
-    };
-    let adwaita = FOUND
-        .lock()
-        .unwrap()
-        .get_or_insert_default()
-        .entry(name.to_owned())
-        .or_insert_with(|| find("Cosmic").map_or_else(|| find("Adwaita"), |_| None))
-        .clone();
-    match adwaita {
+    match crate::central::services::symbol_file(name) {
         Some(path) => widget::icon::from_path(path).symbolic(true),
         None => widget::icon::from_name(name.to_owned()).symbolic(true).handle(),
     }

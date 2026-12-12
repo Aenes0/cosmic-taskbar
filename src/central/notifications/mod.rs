@@ -17,10 +17,15 @@ pub mod toast;
 mod watch;
 
 use std::{
-    path::PathBuf,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
+
+use crate::shared::debounce::{Debounced, Registry, locked};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Notification {
@@ -46,6 +51,9 @@ pub struct Notification {
 
 /// Kept at most, newest first.
 pub const KEEP: usize = 100;
+/// What is kept of a body, at most, in characters: an app that sends a
+/// megabyte of text doesn't fill the history file and every applet's memory.
+pub const BODY_MAX_CHARS: usize = 2000;
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -62,7 +70,11 @@ pub enum Event {
 /// What an event does to the history.
 pub fn apply(list: &mut Vec<Notification>, event: Event) {
     match event {
-        Event::New(notification) => {
+        Event::New(mut notification) => {
+            // Cut where a character ends, never in the middle of one.
+            if let Some((end, _)) = notification.body.char_indices().nth(BODY_MAX_CHARS) {
+                notification.body.truncate(end);
+            }
             // A notification replacing another keeps its id, and is new.
             list.retain(|n| n.restored || n.id != notification.id);
             list.insert(0, notification);
@@ -111,13 +123,104 @@ pub fn revive(list: &mut [Notification]) {
     }
 }
 
-/// Held from a change's reading to its writing: the service's tasks don't
-/// lose each other's changes.
-static WRITING: Mutex<()> = Mutex::new(());
+/// What the stores of one directory share in this process: the history in
+/// memory, and the thread that writes it down. Born with the first change,
+/// gone with the last store that holds it (its writes flushed then).
+struct Live {
+    /// Held from a change's reading to its writing: the service's tasks don't
+    /// lose each other's changes.
+    changing: Mutex<Changing>,
+    /// The history was read from the file once, and the value in `history` is
+    /// the truth from then on.
+    loaded: AtomicBool,
+    history: Debounced<Vec<Notification>>,
+}
 
-/// Where the history is kept: a directory with `notifications.json`.
+struct Changing {
+    /// The file was not a history and was put aside: the first change counts
+    /// as one, to write an empty history over it.
+    put_aside: bool,
+}
+
+static LIVE: Registry<Live> = Registry::new();
+
+impl Live {
+    fn open(dir: &Path) -> Live {
+        let (list, loaded, put_aside) = match read_for_state(dir) {
+            Some((list, put_aside)) => (list, true, put_aside),
+            None => (Vec::new(), false, false),
+        };
+        let dir = dir.to_owned();
+        Live {
+            changing: Mutex::new(Changing { put_aside }),
+            loaded: AtomicBool::new(loaded),
+            history: Debounced::new(list, move |list: &Vec<Notification>| save(&dir, list)),
+        }
+    }
+}
+
+fn file(dir: &Path) -> PathBuf {
+    dir.join("notifications.json")
+}
+
+/// The file as it is, and what's wrong with it, if anything.
+fn read_file(dir: &Path) -> (Vec<Notification>, Problem) {
+    let file = file(dir);
+    let data = match std::fs::read(&file) {
+        Ok(data) => data,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Problem::None);
+        }
+        Err(err) => {
+            tracing::warn!("notification history {} not read: {err}", file.display());
+            return (Vec::new(), Problem::Unreadable);
+        }
+    };
+    match serde_json::from_slice(&data) {
+        Ok(list) => (list, Problem::None),
+        Err(err) => {
+            tracing::warn!("notification history {} is not valid: {err}", file.display());
+            (Vec::new(), Problem::Invalid)
+        }
+    }
+}
+
+/// What a state starts from: the file's history, or an empty one when there
+/// is none or it was put aside (and then true). None when the file can't be
+/// read now: it stays as it is, and is read again later.
+fn read_for_state(dir: &Path) -> Option<(Vec<Notification>, bool)> {
+    let (list, problem) = read_file(dir);
+    match problem {
+        Problem::None => Some((list, false)),
+        Problem::Unreadable => None,
+        Problem::Invalid => {
+            let (file, bad) = (file(dir), file(dir).with_extension("json.bad"));
+            if let Err(err) = std::fs::rename(&file, &bad) {
+                tracing::warn!("notification history {} not put aside: {err}", file.display());
+                return None;
+            }
+            Some((list, true))
+        }
+    }
+}
+
+/// Written to a file beside, then moved in place: a reader sees the old
+/// history or the new one, never half of one.
+fn save(dir: &Path, list: &[Notification]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = file(dir);
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_vec(list).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &path).inspect_err(|_| _ = std::fs::remove_file(&tmp))
+}
+
+/// Where the history is kept: a directory with `notifications.json`. The
+/// stores of one directory in a process share one history in memory (read
+/// from the file once), written down in groups.
 pub struct Store {
     dir: PathBuf,
+    live: Mutex<Option<Arc<Live>>>,
 }
 
 impl Store {
@@ -129,100 +232,90 @@ impl Store {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
             })
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        Store { dir: state.join(crate::central::APP_ID) }
+        Store::in_dir(state.join(crate::central::APP_ID))
     }
 
     #[cfg(test)]
     pub fn at(dir: PathBuf) -> Store {
-        Store { dir }
+        Store::in_dir(dir)
     }
 
-    fn file(&self) -> PathBuf {
-        self.dir.join("notifications.json")
+    fn in_dir(dir: PathBuf) -> Store {
+        Store { dir, live: Mutex::new(None) }
     }
 
-    /// The file as it is, and what's wrong with it, if anything.
-    fn read(&self) -> (Vec<Notification>, Problem) {
-        let file = self.file();
-        let data = match std::fs::read(&file) {
-            Ok(data) => data,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return (Vec::new(), Problem::None);
-            }
-            Err(err) => {
-                tracing::warn!("notification history {} not read: {err}", file.display());
-                return (Vec::new(), Problem::Unreadable);
-            }
-        };
-        match serde_json::from_slice(&data) {
-            Ok(list) => (list, Problem::None),
-            Err(err) => {
-                tracing::warn!("notification history {} is not valid: {err}", file.display());
-                (Vec::new(), Problem::Invalid)
-            }
-        }
+    /// The state of this directory, started when there is none.
+    fn live(&self) -> Arc<Live> {
+        let mut mine = locked(&self.live);
+        mine.get_or_insert_with(|| LIVE.join(&self.dir, || Live::open(&self.dir))).clone()
     }
 
-    /// The history now; empty when there's none or it's not valid.
+    /// The history now: the one in memory when a store of this directory
+    /// changed it already, else what the file says (nothing is started
+    /// for reading). Empty when there's none or it's not valid.
     pub fn load(&self) -> Vec<Notification> {
-        self.read().0
-    }
-
-    /// Written to a file beside, then moved in place: a reader sees the old
-    /// history or the new one, never half of one.
-    fn save(&self, list: &[Notification]) {
-        let path = self.file();
-        if let Err(err) = std::fs::create_dir_all(&self.dir) {
-            tracing::warn!("notification history {} not made: {err}", self.dir.display());
-            return;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let json = match serde_json::to_vec(list) {
-            Ok(json) => json,
-            Err(err) => {
-                tracing::warn!("notification history not encoded: {err}");
-                return;
-            }
-        };
-        if let Err(err) = std::fs::write(&tmp, json) {
-            tracing::warn!("notification history {} not written: {err}", tmp.display());
-        } else if let Err(err) = std::fs::rename(&tmp, &path) {
-            tracing::warn!("notification history {} not moved in place: {err}", path.display());
-            _ = std::fs::remove_file(&tmp);
+        let live = LIVE.with_live(&self.dir, |live| {
+            live.loaded.load(Ordering::Acquire).then(|| live.history.get())
+        });
+        match live.flatten() {
+            Some(list) => list,
+            None => read_file(&self.dir).0,
         }
     }
 
-    /// Change what's on disk now, not what was read long ago, and write it
-    /// down. The history comes back.
+    /// `hook` is called after each write of the history to its file, on the
+    /// writer thread: for those who read the file from another process to
+    /// read it again. One hook per directory in the process: a new one
+    /// replaces the old one. The service connects it when it starts.
+    pub fn on_saved(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.live().history.on_saved(hook);
+    }
+
+    /// Writes down now what is waiting to be.
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        if let Some(live) = locked(&self.live).as_ref() {
+            live.history.flush();
+        }
+    }
+
+    /// Change the history in memory, and write it down soon. The history
+    /// comes back.
     pub fn change(&self, f: impl FnOnce(&mut Vec<Notification>)) -> Vec<Notification> {
         self.update(f).0
     }
 
     /// Like `change`, and whether the history is different now. Nothing is
     /// written when it isn't, nor when the file couldn't be read: that one
-    /// stays as it is.
+    /// stays as it is, and is read again at the next one.
     pub fn update(&self, f: impl FnOnce(&mut Vec<Notification>)) -> (Vec<Notification>, bool) {
-        // The file is moved in place at the end, so a panic elsewhere left it whole.
-        let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (mut list, problem) = self.read();
-        match problem {
-            Problem::None => {}
-            Problem::Unreadable => return (list, false),
-            Problem::Invalid => {
-                let (file, bad) = (self.file(), self.file().with_extension("json.bad"));
-                if let Err(err) = std::fs::rename(&file, &bad) {
-                    tracing::warn!("notification history {} not put aside: {err}", file.display());
-                    return (list, false);
-                }
-            }
+        let live = self.live();
+        let mut changing = locked(&live.changing);
+        if !live.loaded.load(Ordering::Acquire) {
+            let Some((list, put_aside)) = read_for_state(&self.dir) else {
+                return (Vec::new(), false);
+            };
+            live.history.adopt(list);
+            changing.put_aside = put_aside;
+            live.loaded.store(true, Ordering::Release);
         }
+        let mut list = live.history.get();
         let before = list.clone();
         f(&mut list);
-        let changed = list != before || problem == Problem::Invalid;
+        let changed = list != before || std::mem::take(&mut changing.put_aside);
         if changed {
-            self.save(&list);
+            live.history.set(list.clone());
         }
         (list, changed)
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let live = self.live.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(live) = live {
+            LIVE.leave(&self.dir, live);
+        }
     }
 }
 
@@ -592,6 +685,7 @@ mod tests {
         let store = Store::at(dir.clone());
         let list = store.change(|l| l.push(note(1, false)));
         assert_eq!(list.len(), 1);
+        store.flush();
         assert!(dir.join("notifications.json").exists());
         assert!(!dir.join("notifications.json.tmp").exists());
         assert_eq!(store.load(), list);
@@ -603,6 +697,8 @@ mod tests {
         let store = Store::at(dir.clone());
         store.change(|l| l.push(note(1, false)));
         assert_eq!(store.load().len(), 1);
+        store.flush();
+        assert!(dir.join("notifications.json").exists());
     }
 
     #[test]
@@ -935,6 +1031,7 @@ mod tests {
             std::fs::read(dir.join("notifications.json.bad")).unwrap(),
             original
         );
+        store.flush();
         assert!(!dir.join("notifications.json.tmp").exists());
         assert_eq!(std::fs::read(dir.join("notifications.json")).unwrap(), b"[]");
         assert_eq!(store.load().len(), 0);
@@ -1032,14 +1129,38 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_could_not_be_read_is_read_again_at_the_next_update() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("io-error-then-fine");
+        let file = dir.join("notifications.json");
+        std::fs::write(&file, serde_json::to_vec(&vec![note(1, false)]).unwrap()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            // Running as root: the mode doesn't stop the reading.
+            return;
+        }
+        let store = Store::at(dir.clone());
+        assert!(!store.update(|l| l.push(note(2, false))).1);
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (list, changed) = store.update(|l| l.push(note(2, false)));
+
+        assert!(changed);
+        assert_eq!(ids(&list), [(1, false), (2, false)]);
+        assert_eq!(store.load(), list);
+    }
+
+    #[test]
     fn a_change_that_changes_nothing_is_not_written() {
         let dir = scratch("no-op");
         let store = Store::at(dir.clone());
         store.update(|l| l.push(note(1, false)));
+        store.flush();
         let before = std::fs::metadata(dir.join("notifications.json")).unwrap().modified().unwrap();
         std::thread::sleep(Duration::from_millis(20));
 
         let (list, changed) = store.update(|l| remove(l, 99, false));
+        store.flush();
 
         assert!(!changed);
         assert_eq!(list.len(), 1);
@@ -1047,6 +1168,49 @@ mod tests {
         assert_eq!(before, after);
         let (_, changed) = store.update(|l| remove(l, 1, false));
         assert!(changed);
+    }
+
+    #[test]
+    fn a_long_body_is_cut_at_the_cap_on_a_char_boundary() {
+        // Two bytes each: a cut by bytes would land in the middle of one.
+        let mut long = note(1, false);
+        long.body = "é".repeat(BODY_MAX_CHARS + 500);
+        let mut exact = note(2, false);
+        exact.body = "ã".repeat(BODY_MAX_CHARS);
+        let mut short = note(3, false);
+        short.body = "short".into();
+        let mut list = Vec::new();
+
+        apply(&mut list, Event::New(long));
+        apply(&mut list, Event::New(exact));
+        apply(&mut list, Event::New(short));
+
+        assert_eq!(list[2].body.chars().count(), BODY_MAX_CHARS);
+        assert_eq!(list[2].body, "é".repeat(BODY_MAX_CHARS));
+        assert_eq!(list[1].body, "ã".repeat(BODY_MAX_CHARS));
+        assert_eq!(list[0].body, "short");
+    }
+
+    #[test]
+    fn the_store_tells_when_the_history_is_on_disk() {
+        let dir = scratch("on-saved");
+        let store = Store::at(dir.clone());
+        let (told, tell) = std::sync::mpsc::channel::<usize>();
+        let file = dir.join("notifications.json");
+        store.on_saved(move || {
+            let on_disk = std::fs::read(&file)
+                .ok()
+                .and_then(|data| serde_json::from_slice::<Vec<Notification>>(&data).ok());
+            _ = told.send(on_disk.map_or(usize::MAX, |list| list.len()));
+        });
+
+        store.update(|l| l.push(note(1, false)));
+        // Not yet: the disk follows later.
+        assert!(tell.try_recv().is_err());
+        store.flush();
+
+        assert_eq!(tell.recv_timeout(Duration::from_secs(2)), Ok(1));
+        assert!(tell.try_recv().is_err());
     }
 
     #[test]

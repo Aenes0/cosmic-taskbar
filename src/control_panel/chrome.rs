@@ -100,11 +100,11 @@ fn unit_matters(section: Section, unit: &str) -> bool {
     match section {
         Section::System => true,
         Section::Power => matches!(unit, "power-profiles-daemon.service" | "economia-energia.service"),
-        Section::Central => matches!(unit, "central-panels.service" | "central-clipboard.service"),
-        Section::Monitor => unit == "central-panels.service",
-        Section::Notifications => unit == "central-notifications.service",
-        Section::DevicesOsd => unit == "logi-osd.service",
-        Section::Optional => unit == "cosmic-switcher.service",
+        Section::Central
+        | Section::Monitor
+        | Section::Notifications
+        | Section::DevicesOsd
+        | Section::Optional => unit == "cosmic-taskbar-shell.service",
         _ => false,
     }
 }
@@ -194,16 +194,27 @@ mod tests {
 
     #[test]
     fn stopped_units_alert_only_their_sections() {
-        let units = [("logi-osd.service", stopped())];
-        assert!(section_has_stopped(Section::DevicesOsd, &units));
-        assert!(section_has_stopped(Section::System, &units));
+        let units = [("cosmic-taskbar-shell.service", stopped())];
+        for section in [
+            Section::Central,
+            Section::Monitor,
+            Section::Notifications,
+            Section::DevicesOsd,
+            Section::Optional,
+            Section::System,
+        ] {
+            assert!(section_has_stopped(section, &units), "{section:?}");
+        }
         assert!(!section_has_stopped(Section::Power, &units));
         // unidade ausente ou ativa não alerta
         let ok = [
-            ("logi-osd.service", UnitHealth { loaded: false, active: false }),
-            ("cosmic-switcher.service", UnitHealth { loaded: true, active: true }),
+            ("cosmic-taskbar-shell.service", UnitHealth { loaded: true, active: true }),
+            ("economia-energia.service", UnitHealth { loaded: false, active: false }),
         ];
         assert!(!section_has_stopped(Section::System, &ok));
+        assert!(!section_has_stopped(Section::Central, &ok));
+        let absent = [("cosmic-taskbar-shell.service", UnitHealth { loaded: false, active: false })];
+        assert!(!section_has_stopped(Section::DevicesOsd, &absent));
     }
 
     #[test]
@@ -213,8 +224,54 @@ mod tests {
         assert!(category_alert(Category::System, &none, true, false)); // Energia pendente
         assert!(category_alert(Category::Appearance, &none, false, true)); // OSD pendente
         assert!(!category_alert(Category::Protection, &none, true, true));
-        let units = [("cosmic-switcher.service", stopped())];
+        let units = [("cosmic-taskbar-shell.service", stopped())];
         assert!(category_alert(Category::Maintenance, &units, false, false));
         assert!(!category_alert(Category::Home, &units, true, true));
+    }
+
+    /// Percorre `dir` e junta o conteúdo dos `.rs` (caminho, texto).
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+        for entry in std::fs::read_dir(dir).expect("lê o diretório do painel") {
+            let path = entry.expect("entrada do diretório").path();
+            if path.is_dir() {
+                rust_sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).expect("lê o fonte");
+                out.push((path, text));
+            }
+        }
+    }
+
+    #[test]
+    fn no_section_names_a_unit_that_no_longer_exists() {
+        // Os nomes são montados em pedaços para o próprio teste não casar com a varredura.
+        let gone: Vec<String> = [
+            ["central-", "panels"],
+            ["central-", "clipboard"],
+            ["central-", "notifications"],
+            ["cosmic-", "switcher"],
+            ["logi-", "osd"],
+        ]
+        .iter()
+        .map(|parts| parts.concat())
+        .collect();
+        let mut sources = Vec::new();
+        rust_sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/control_panel"), &mut sources);
+        assert!(sources.len() > 10, "a varredura precisa achar o painel inteiro");
+        let mut hits = Vec::new();
+        for (path, text) in &sources {
+            for (n, line) in text.lines().enumerate() {
+                // Caminho de regra udev é arquivo de hardware, não unidade do systemd.
+                if line.contains("/udev/rules.d/") {
+                    continue;
+                }
+                for name in &gone {
+                    if line.contains(name.as_str()) || line.contains(&format!("{name}.service")) {
+                        hits.push(format!("{}:{}: {name}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        assert!(hits.is_empty(), "nomes de unidades que não existem mais: {hits:#?}");
     }
 }

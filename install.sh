@@ -7,10 +7,13 @@
 #   ./install.sh --with-all           -> enables --with-boot-greeter, --with-power and --with-edid
 #   sudo ./install.sh /usr            -> system wide
 #
-# One program, cosmic-taskbar, for every part; each part still runs in a
-# process of its own, from the panel or from its systemd unit, so one that
-# hangs or crashes takes nothing else with it (the units keep their limits
-# and the panels' watchdog).
+# One program, cosmic-taskbar, for the whole shell: a single resident process
+# (`cosmic-taskbar shell`, started by its socket-activated user service, in its
+# own slice) that holds the preview, the menus, the Start menu, the Central,
+# Alt+Tab, the notifications, the clipboard and the Logitech devices; the
+# panel's applets are thin clients of it. The old program names stay as links.
+# When the protocol between the applets and the shell changes, the panel is
+# restarted once, so the applets it holds are the new ones.
 set -e
 cd "$(dirname "$0")"
 prefix=""
@@ -45,7 +48,7 @@ prefix="${prefix:-$HOME/.local}"
 bin=cosmic-taskbar
 bindir="$prefix/bin"
 
-cargo build --release
+cargo build --release --locked
 install -Dm0755 "target/release/$bin" "$bindir/$bin"
 
 # Greeter & Lockscreen customizado (aenes-greeter), absorvido em greeter/.
@@ -87,32 +90,28 @@ rm -f "$apps/io.github.Aenes0.CosmicTray.desktop"
 install -Dm0644 "data/central/$central.metainfo.xml" "$prefix/share/metainfo/$central.metainfo.xml"
 install -Dm0644 "data/central/icons/scalable/apps/$central.svg" "$prefix/share/icons/hicolor/scalable/apps/$central.svg"
 
-# The Central's services (clipboard, notifications' history, the panels'
-# host), as user units also activated over D-Bus.
+# The Central's services (clipboard, notifications' history, the panels' host) are the shell's
+# now: their names on the D-Bus still activate something, and that is the shell.
 units="$prefix/share/systemd/user"
 dbus="$prefix/share/dbus-1/services"
 mkdir -p "$units" "$dbus"
-for unit in central-clipboard central-notifications central-panels; do
-    sed "s|@bindir@|$bindir|" "data/central/$unit.service.in" > "$units/$unit.service"
-done
 for name in Clipboard Notifications Panels; do
     sed "s|@bindir@|$bindir|" "data/central/$central.$name.service.in" > "$dbus/$central.$name.service"
 done
 rm -f "$dbus/org.freedesktop.Notifications.service"
-# Isolated Alt+Tab / Super+Tab window switcher (`io.github.Aenes0.CosmicSwitcher`).
-sed "s|@bindir@|$bindir|" "data/switcher/cosmic-switcher.service.in" > "$units/cosmic-switcher.service"
+# The window switcher (`io.github.Aenes0.CosmicSwitcher`) is the shell's: its name on the D-Bus
+# still activates something, and that is the shell.
 sed "s|@bindir@|$bindir|" "data/switcher/io.github.Aenes0.CosmicSwitcher.service.in" > "$dbus/io.github.Aenes0.CosmicSwitcher.service"
+# The single shell (`cosmic-taskbar shell`): its socket (the activation that keeps the applets'
+# connections alive across its restarts), its service and the slice that gives it priority.
+sed "s|@bindir@|$bindir|" data/shell/cosmic-taskbar-shell.service.in > "$units/cosmic-taskbar-shell.service"
+sed "s|@bindir@|$bindir|" data/shell/cosmic-taskbar-shell.socket.in > "$units/cosmic-taskbar-shell.socket"
+install -Dm0644 data/shell/taskbarshell.slice "$units/taskbarshell.slice"
+# Its old name had a hyphen, which nested it inside cosmic.slice.
+rm -f "$units/cosmic-taskbar.slice"
 
-# The Logitech devices' service: for the user, where it always had its unit
-# (in ~/.config, which wins over ~/.local/share); under a system prefix, with
-# the Central's units (root's ~/.config would leave the user without it).
-if [ "$prefix" = "$HOME/.local" ]; then
-    logi_unit="$HOME/.config/systemd/user/logi-osd.service"
-else
-    logi_unit="$units/logi-osd.service"
-fi
-mkdir -p "$(dirname "$logi_unit")"
-sed "s|@bindir@|$bindir|" data/logi/logi-osd.service > "$logi_unit"
+# The Logitech devices' service is the shell's too: only its example config and the udev rule's
+# hint stay here (the unit it had is removed below).
 install -Dm0644 data/logi/config.exemplo "$prefix/share/logi-osd/config.exemplo"
 if [ ! -e /etc/udev/rules.d/70-logi-osd.rules ] && [ ! -e /usr/lib/udev/rules.d/42-logitech-unify-permissions.rules ]; then
     echo "The Logitech service needs /dev/hidraw* access; as root, once:"
@@ -137,6 +136,19 @@ if [ "$prefix" = "$HOME/.local" ]; then
     done
 fi
 
+# The units those had are not wanted any more: the Central's three, the switcher's and the Logitech
+# service's, all the shell's now. A plain ~/.local install stops and disables them first (while
+# their files are still there to be found), before the shell restarts below: an old daemon with
+# Restart=on-failure would fight the shell for the bus names and the hidraw nodes.
+if [ "$prefix" = "$HOME/.local" ]; then
+    systemctl --user disable --now central-clipboard central-notifications central-panels >/dev/null 2>&1 || true
+    systemctl --user disable --now cosmic-switcher logi-osd >/dev/null 2>&1 || true
+fi
+# Only the names that were ours are removed from $dbus: a system prefix holds other packages' files.
+rm -f "$units"/central-*.service "$units/cosmic-switcher.service" "$units/logi-osd.service"
+rm -f "$HOME/.config/systemd/user"/central-*.service \
+    "$HOME/.config/systemd/user/cosmic-switcher.service" "$HOME/.config/systemd/user/logi-osd.service"
+
 # Only a plain ~/.local install starts the services here; system prefixes
 # leave that to the packager. Restarting the panels' host closes an open
 # panel, nothing else: the bar is not touched.
@@ -147,13 +159,13 @@ if [ "$prefix" = "$HOME/.local" ]; then
         echo "Installed, but the user's systemd did not answer: the services start at the next login."
         exit 0
     fi
-    for unit in central-clipboard central-notifications central-panels cosmic-switcher logi-osd; do
-        systemctl --user enable "$unit.service" >/dev/null 2>&1 || true
-        systemctl --user restart "$unit.service" || echo "could not restart $unit now; it starts at the next login"
-    done
-    # Restart resident panel-spawned hosts so they pick up the freshly installed binary.
-    pkill -f "cosmic-taskbar --(menu|tools)$" >/dev/null 2>&1 || true
-    pkill -f "cosmic-taskbar --taskbar-popups$" >/dev/null 2>&1 || true
+    # The shell: the socket first, so the applets and `cosmic-taskbar ctl` can connect while it restarts.
+    systemctl --user enable --now cosmic-taskbar-shell.socket || echo "could not start cosmic-taskbar-shell.socket now; it starts at the next login"
+    systemctl --user enable cosmic-taskbar-shell.service >/dev/null 2>&1 || true
+    systemctl --user restart cosmic-taskbar-shell.service || echo "could not restart cosmic-taskbar-shell.service now; it starts at the next login"
+    # The old resident hosts the panel spawned (menu, tools, popups) are the shell's now: stop them
+    # one last time, so none keeps running the old binary.
+    pkill -f "cosmic-taskbar --(menu|tools|taskbar-popups)$" >/dev/null 2>&1 || true
     for path_unit in fix-brave-pwa-icons wallpapers-monitores; do
         systemctl --user enable --now "$path_unit.path" >/dev/null 2>&1 || true
     done
@@ -162,6 +174,9 @@ if [ "$prefix" = "$HOME/.local" ]; then
     systemctl --user enable --now cosmic-taskbar-update.timer >/dev/null 2>&1 || true
     mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/cosmic-taskbar"
     printf '%s\n' "$PWD" > "${XDG_CONFIG_HOME:-$HOME/.config}/cosmic-taskbar/repo_path"
+    if [ -x /opt/urserver/urserver ] && [ -x "extras/unified-remote/apply-unified-remote.sh" ]; then
+        ./extras/unified-remote/apply-unified-remote.sh >/dev/null 2>&1 || true
+    fi
 fi
 if [ "$with_boot_greeter" -eq 1 ] && [ -x "extras/greeter/apply-greeter.sh" ]; then
     echo "Applying isolated boot login screen (aenes-greeter)..."
@@ -198,6 +213,27 @@ if [ "$prefix" = "$HOME/.local" ] && [ -x ./setup.sh ]; then
     echo "Installed and set up."
 else
     echo "Installed. Run ./setup.sh to use the taskbar and the Start menu in the panel."
+fi
+# The applets the panel holds talk to the shell over a versioned protocol: when the version
+# changed since the last install, the panel restarts (once) so they are the new ones. The version
+# is read from the source this script runs from; what was last installed is recorded beside the
+# user's state. A restart that fails (or a version that cannot be read) records nothing, so the
+# next install tries again.
+if [ "$prefix" = "$HOME/.local" ]; then
+    proto_now=$(sed -n 's/^pub const PROTO_VERSION: u16 = \([0-9][0-9]*\);.*/\1/p' src/shell/proto.rs 2>/dev/null | head -1)
+    proto_file="${XDG_STATE_HOME:-$HOME/.local/state}/cosmic-taskbar/proto_version"
+    proto_then=$(cat "$proto_file" 2>/dev/null || true)
+    if [ -z "$proto_now" ]; then
+        echo "Could not read PROTO_VERSION from src/shell/proto.rs: restarting the panel anyway; the version is not recorded."
+        "$bindir/reiniciar-painel" >/dev/null 2>&1 || echo "Could not restart the panel (reiniciar-painel failed)."
+    elif [ "$proto_now" != "$proto_then" ]; then
+        if "$bindir/reiniciar-painel" >/dev/null 2>&1; then
+            mkdir -p "$(dirname "$proto_file")"
+            printf '%s\n' "$proto_now" > "$proto_file"
+        else
+            echo "Could not restart the panel (reiniciar-painel failed): the applets keep the old protocol until the next install."
+        fi
+    fi
 fi
 if [ "$with_boot_greeter" -eq 0 ] && [ "$prefix" = "$HOME/.local" ] && ! systemctl is-enabled --quiet aenes-greeter.service 2>/dev/null; then
     echo "Tip: run ./install.sh --with-boot-greeter (or --with-all) to also enable the custom login screen at boot."

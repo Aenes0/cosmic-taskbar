@@ -1,0 +1,33 @@
+[Unit]
+Description=cosmic-taskbar: shell (prévia, menus, Iniciar, Central, Alt+Tab, avisos)
+Requires=cosmic-taskbar-shell.socket
+After=cosmic-taskbar-shell.socket graphical-session.target
+PartOf=graphical-session.target
+# Fast fixed restart below; this only stops a crash loop at startup (30 starts in 60 s),
+# never a short run of crashes.
+StartLimitIntervalSec=60s
+StartLimitBurst=30
+
+[Service]
+# Renderizador do shell: tiny-skia. Com wgpu ficavam ~8 wl_registry por superfície sem destruir
+# (Vulkan WSI) e a latência foi igual ou pior (medição da correção C1, 2026-12-11).
+Environment=COSMIC_TASKBAR_SHELL_BACKEND=tiny-skia
+Type=notify
+NotifyAccess=main
+ExecStart=@bindir@/cosmic-taskbar shell
+WatchdogSec=20
+Restart=always
+# Fixed, no RestartSteps/RestartMaxDelaySec: the spec wants the shell back in <= 1 s even after
+# several crashes in a row.
+RestartSec=100ms
+Slice=taskbarshell.slice
+# 100 is the floor a user unit may ask for.
+OOMScoreAdjust=100
+MemoryMin=96M
+MemoryLow=256M
+MemoryMax=1G
+MemorySwapMax=0
+TasksMax=256
+
+[Install]
+WantedBy=graphical-session.target

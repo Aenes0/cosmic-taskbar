@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::design::tokens as tok;
 
 /// App and window icons are this much larger than their base size.
 const ICON_SCALE: f32 = 1.15;
@@ -29,37 +30,20 @@ pub struct Palette {
 pub fn palette(theme: &cosmic::Theme) -> Palette {
     let cosmic = theme.cosmic();
     let accent: Color = cosmic.accent_color().into();
-    let rgba = |r: u8, g: u8, b: u8, a: f32| Color::from_rgba8(r, g, b, a);
-    if cosmic.is_dark {
-        Palette {
-            bg: rgba(36, 36, 36, 1.0),
-            popup: rgba(44, 44, 44, 1.0),
-            border: rgba(255, 255, 255, 0.08),
-            hover: rgba(255, 255, 255, 0.06),
-            selected: rgba(255, 255, 255, 0.09),
-            card: rgba(43, 43, 43, 1.0),
-            folder: rgba(255, 255, 255, 0.05),
-            text: rgba(255, 255, 255, 1.0),
-            dim: rgba(255, 255, 255, 0.6),
-            footer: rgba(28, 28, 28, 1.0),
-            field: rgba(28, 28, 28, 1.0),
-            accent,
-        }
-    } else {
-        Palette {
-            bg: rgba(243, 243, 243, 1.0),
-            popup: rgba(249, 249, 249, 1.0),
-            border: rgba(0, 0, 0, 0.09),
-            hover: rgba(0, 0, 0, 0.04),
-            selected: rgba(0, 0, 0, 0.06),
-            card: rgba(250, 250, 250, 1.0),
-            folder: rgba(255, 255, 255, 0.75),
-            text: rgba(26, 26, 26, 1.0),
-            dim: rgba(0, 0, 0, 0.6),
-            footer: rgba(236, 236, 236, 1.0),
-            field: rgba(255, 255, 255, 1.0),
-            accent,
-        }
+    let ink = if cosmic.is_dark { tok::MENU_DARK } else { tok::MENU_LIGHT };
+    Palette {
+        bg: ink.bg,
+        popup: ink.popup,
+        border: ink.border,
+        hover: ink.hover,
+        selected: ink.selected,
+        card: ink.card,
+        folder: ink.folder,
+        text: ink.text,
+        dim: ink.dim,
+        footer: ink.footer,
+        field: ink.field,
+        accent,
     }
 }
 
@@ -79,7 +63,7 @@ pub fn flat_class(p: Palette, selected: bool) -> theme::Button {
         background: (hovered || selected).then(|| {
             Background::Color(if pressed { p.card } else if hovered { p.hover } else { p.selected })
         }),
-        border_radius: 4.0.into(),
+        border_radius: tok::RADIUS_ROW.into(),
         text_color: Some(p.text),
         icon_color: Some(p.text),
         ..button::Style::new()
@@ -90,7 +74,7 @@ pub fn flat_class(p: Palette, selected: bool) -> theme::Button {
 pub(super) fn pill_class(p: Palette) -> theme::Button {
     button_class(move |hovered, _| button::Style {
         background: Some(Background::Color(if hovered { p.selected } else { p.folder })),
-        border_radius: 4.0.into(),
+        border_radius: tok::RADIUS_ROW.into(),
         border_width: 1.0,
         border_color: p.border,
         text_color: Some(p.text),
@@ -103,7 +87,7 @@ pub(super) fn pill_class(p: Palette) -> theme::Button {
 pub(super) fn folder_class(p: Palette) -> theme::Button {
     button_class(move |hovered, _| button::Style {
         background: Some(Background::Color(if hovered { p.selected } else { p.folder })),
-        border_radius: 8.0.into(),
+        border_radius: tok::RADIUS_ITEM.into(),
         border_width: 1.0,
         border_color: p.border,
         text_color: Some(p.text),

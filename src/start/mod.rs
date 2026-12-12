@@ -2,7 +2,7 @@
 
 mod anim;
 mod backend;
-mod menu;
+pub(crate) mod menu;
 mod texts;
 mod uninstall;
 mod tools;
@@ -20,8 +20,8 @@ pub static BACKEND: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync:
 /// journal (~7 100 lines), so only its errors pass.
 const DEFAULT_LOG: &str = "warn,cosmic_taskbar=info,usvg=error";
 
-/// The Start menu's modes: the button the panel runs, the `--menu` service,
-/// `--tools` and `--show-desktop`.
+/// The Start menu's modes: the button the panel runs and `--show-desktop`. The menu itself is a part
+/// of the shell, and `--menu` and `--tools` are commands to it (see `shell::ctl`).
 pub fn run() -> cosmic::iced::Result {
     // The D-Bus library starts a runtime with a thread per core (32 here),
     // for the little it does: one is plenty. Set before any thread starts.
@@ -29,32 +29,18 @@ pub fn run() -> cosmic::iced::Result {
     // SAFETY: nothing else runs yet.
     unsafe { std::env::set_var("TOKIO_WORKER_THREADS", "1") };
     crate::shared::logging::init(DEFAULT_LOG, &[]);
-    // The menu, which stays running, hidden between uses: a second run
-    // only asks the first to show or hide.
-    // Win+X's "Desktop", by itself.
+    // Win+X's "Desktop": a command to the shell's window service, over its socket.
     if std::env::args().any(|arg| arg == "--show-desktop") {
-        menu::show_desktop();
-        return Ok(());
-    }
-    let tools = std::env::args().any(|arg| arg == "--tools");
-    if tools || std::env::args().any(|arg| arg == "--menu") {
-        // Before anything else: it may set ICED_BACKEND.
-        backend::init_menu();
-        let running = if tools { menu::tools_running() } else { menu::toggle_running() };
-        if running {
-            return Ok(());
+        use crate::shell::{activation, ctl, proto::AppletCmd};
+        if let Err(err) = ctl::send_once(&activation::socket_path(), AppletCmd::ShowDesktop(crate::shell::proto::DesktopAction::Hide), false) {
+            tracing::debug!("show desktop: {err}");
+            eprintln!("cosmic-taskbar: shell fora do ar (systemctl --user status cosmic-taskbar-shell.socket)");
         }
-        own_output();
-        menu::migrate();
-        let settings = cosmic::app::Settings::default()
-            .no_main_window(true)
-            .exit_on_close(false)
-            .transparent(true);
-        return cosmic::app::run::<menu::StartMenu>(settings, tools);
+        return Ok(());
     }
     // Else the button, as the panel runs it. It draws on the CPU: the GPU
     // would cost it memory and the driver's wakeups, for a button. The
-    // menu, which scrolls long lists, draws on the GPU.
+    // menu, which scrolls long lists, draws on the GPU (in the shell).
     backend::init_button();
     cosmic::applet::run::<menu::StartButton>(())
 }
@@ -68,11 +54,6 @@ pub fn run_workspaces() -> cosmic::iced::Result {
     crate::shared::logging::init(DEFAULT_LOG, &[]);
     backend::init_button();
     cosmic::applet::run::<menu::WorkspacesButton>(())
-}
-
-/// The service's own line to the journal (see `shared::journal`).
-fn own_output() {
-    crate::shared::journal::own_output("cosmic-taskbar-menu");
 }
 
 #[cfg(test)]

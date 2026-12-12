@@ -235,7 +235,7 @@ fn job(id: &str, handle: Option<u32>) -> Job<u32> {
 /// Queues `jobs`, closes the channel and runs the loop to the end.
 fn run_loop(
     jobs: Vec<Job<u32>>,
-    gate: impl Fn() -> bool,
+    gate: impl Fn(&String) -> bool,
     work: impl FnMut(&u32) -> Option<u32>,
 ) -> Out {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -251,7 +251,7 @@ fn run_loop(
 #[test]
 fn worker_answers_each_request_once_in_order() {
     let jobs = (0..5).map(|n| job(&format!("w{n}"), Some(n))).collect();
-    let out = run_loop(jobs, || true, |h| Some(h * 10));
+    let out = run_loop(jobs, |_| true, |h| Some(h * 10));
     let want: Out = (0..5).map(|n| (format!("w{n}"), Some(n * 10))).collect();
     assert_eq!(out, want);
 }
@@ -261,7 +261,7 @@ fn worker_answers_none_without_handle() {
     let calls = AtomicUsize::new(0);
     let out = run_loop(
         vec![job("a", None), job("b", Some(1))],
-        || true,
+        |_| true,
         |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             Some(7)
@@ -280,7 +280,7 @@ fn worker_closed_gate_skips_job_but_answers() {
     let jobs = (0..3).map(|n| job(&format!("g{n}"), Some(n))).collect();
     let out = run_loop(
         jobs,
-        || false,
+        |_| false,
         |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             Some(1)
@@ -294,7 +294,7 @@ fn worker_closed_gate_skips_job_but_answers() {
 #[test]
 fn worker_gate_is_checked_before_every_job() {
     let left = AtomicUsize::new(2);
-    let gate = || {
+    let gate = |_: &String| {
         left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
     };
@@ -306,7 +306,7 @@ fn worker_gate_is_checked_before_every_job() {
 
 #[test]
 fn worker_job_failure_answers_none() {
-    let out = run_loop(vec![job("x", Some(1))], || true, |_| None);
+    let out = run_loop(vec![job("x", Some(1))], |_| true, |_| None);
     assert_eq!(out, vec![("x".to_string(), None)]);
 }
 
@@ -355,7 +355,7 @@ fn worker_runs_one_job_at_a_time() {
     };
     worker_loop(
         rx,
-        || true,
+        |_| true,
         work,
         |_, _| {
             answers.fetch_add(1, Ordering::SeqCst);
@@ -441,7 +441,7 @@ fn worker_answers_with_any_kind_of_id() {
     let _ = tx.send(Job { id: 8u8, handle: None });
     drop(tx);
     let out = std::cell::RefCell::new(Vec::new());
-    worker_loop(rx, || true, |h| Some(*h), |id, res| out.borrow_mut().push((id, res)));
+    worker_loop(rx, |_| true, |h| Some(*h), |id, res| out.borrow_mut().push((id, res)));
     assert_eq!(out.into_inner(), vec![(7u8, Some(1u32)), (8u8, None)]);
 }
 

@@ -126,7 +126,7 @@ fn dot<'a>(hue: Hue) -> Element<'a, Message> {
         .height(Length::Fixed(8.0))
         .class(theme::Container::custom(move |theme| widget::container::Style {
             background: Some(Background::Color(hue.color(theme.cosmic().is_dark))),
-            border: iced::Border { radius: 4.0.into(), ..Default::default() },
+            border: iced::Border { radius: crate::shared::design::tokens::RADIUS_ROW.into(), ..Default::default() },
             ..Default::default()
         }))
         .into()
@@ -155,7 +155,7 @@ fn stat<'a>(label: &str, value: String, hue: Option<Hue>) -> Element<'a, Message
         let component = &crate::central::widgets::card(theme.cosmic());
         widget::container::Style {
             background: Some(Background::Color(component.base.into())),
-            border: iced::Border { radius: 10.0.into(), ..Default::default() },
+            border: iced::Border { radius: crate::shared::design::tokens::CARD_RADIUS.into(), ..Default::default() },
             ..Default::default()
         }
     }))
@@ -248,7 +248,7 @@ fn title_class() -> theme::Button {
         let background = cosmic.background(theme.transparent);
         button::Style {
             background: hovered.then(|| Background::Color(background.component.hover.into())),
-            border_radius: 10.0.into(),
+            border_radius: crate::shared::design::tokens::CARD_RADIUS.into(),
             text_color: Some(background.on.into()),
             icon_color: Some(background.on.into()),
             ..button::Style::new()
@@ -929,7 +929,7 @@ impl Monitor {
                     let component = &crate::central::widgets::card(theme.cosmic());
                     widget::container::Style {
                         background: Some(Background::Color(component.base.into())),
-                        border: iced::Border { radius: 10.0.into(), ..Default::default() },
+                        border: iced::Border { radius: crate::shared::design::tokens::CARD_RADIUS.into(), ..Default::default() },
                         ..Default::default()
                     }
                 }))
@@ -1434,7 +1434,7 @@ impl Monitor {
                         let component = &crate::central::widgets::card(theme.cosmic());
                         widget::container::Style {
                             background: Some(Background::Color(component.base.into())),
-                            border: iced::Border { radius: 10.0.into(), ..Default::default() },
+                            border: iced::Border { radius: crate::shared::design::tokens::CARD_RADIUS.into(), ..Default::default() },
                             ..Default::default()
                         }
                     })),
@@ -1505,7 +1505,7 @@ impl Monitor {
                     color.a = 0.16;
                     widget::container::Style {
                         background: Some(Background::Color(color)),
-                        border: iced::Border { radius: 11.0.into(), ..Default::default() },
+                        border: iced::Border { radius: crate::shared::design::tokens::RADIUS_CHIP.into(), ..Default::default() },
                         ..Default::default()
                     }
                 }));

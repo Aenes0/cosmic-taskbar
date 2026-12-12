@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::shared::design::tokens as tok;
 use cosmic::{
     Element, theme,
     iced::{self, Alignment, Background, Border, Color, Length, widget::text::Wrapping},
@@ -326,9 +327,9 @@ pub fn pinned_group_tile<'a>(
 /// Background of the "Unpin" bar: a red gradient when hot, a discreet gray otherwise.
 pub fn unpin_background(hot: bool) -> Background {
     if !hot {
-        return Background::Color(Color::from_rgba(0.5, 0.5, 0.5, 0.18));
+        return Background::Color(tok::NEUTRAL_WASH);
     }
-    let red = |a: f32| Color::from_rgba(0.80, 0.18, 0.18, a);
+    let red = |a: f32| Color { a, ..tok::DANGER };
     Background::Gradient(iced::Gradient::Linear(
         iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
             .add_stop(0.0, red(0.55))
@@ -345,7 +346,7 @@ pub fn unpin_bar<'a>(label: &'a str, width: f32, hot: bool, p: Palette) -> Eleme
         .center_y(Length::Fixed(UNPIN_BAR_HEIGHT))
         .class(theme::Container::custom(move |_| widget::container::Style {
             background: Some(unpin_background(hot)),
-            border: Border { radius: 6.0.into(), ..Default::default() },
+            border: Border { radius: tok::RADIUS_BUTTON.into(), ..Default::default() },
             ..Default::default()
         }))
         .into()

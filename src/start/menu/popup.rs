@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::design::tokens as tok;
 
 /// The menu's rectangle on a surface of `surface`'s size.
 pub(super) fn menu_rect(surface: iced::Size, on_top: bool, size: iced::Size) -> iced::Rectangle {
@@ -59,7 +60,7 @@ impl StartMenu {
         let (groups, edit) = switch_edit(&self.groups, self.group_edit.take(), id);
         if groups != self.groups {
             self.groups = groups;
-            save_groups(&self.groups);
+            self.prefs.groups(&self.groups);
         }
         let Some(edit) = edit else {
             return Task::none();
@@ -79,8 +80,8 @@ impl StartMenu {
         let (pinned, groups) = drop::delete_group(&self.pinned, &self.groups, id);
         self.pinned = pinned;
         self.groups = groups;
-        save_pinned(&self.pinned);
-        save_groups(&self.groups);
+        self.save_pinned();
+        self.prefs.groups(&self.groups);
         self.close_menu();
     }
 
@@ -92,7 +93,7 @@ impl StartMenu {
         let renamed = self.groups.rename(id, &draft);
         if renamed != self.groups {
             self.groups = renamed;
-            save_groups(&self.groups);
+            self.prefs.groups(&self.groups);
         }
     }
 
@@ -284,9 +285,9 @@ impl StartMenu {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .class(theme::Container::custom(move |_| widget::container::Style {
-                    background: dim.then(|| Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.45))),
+                    background: dim.then(|| Background::Color(tok::SCRIM_HEAVY)),
                     border: iced::Border {
-                        radius: 8.0.into(),
+                        radius: tok::RADIUS_ITEM.into(),
                         ..Default::default()
                     },
                     ..Default::default()

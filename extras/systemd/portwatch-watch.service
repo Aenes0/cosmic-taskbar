@@ -1,0 +1,12 @@
+[Unit]
+Description=Vigia do PortWatch VI: avisa quando o cenário do site muda
+PartOf=graphical-session.target
+After=graphical-session.target network-online.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/portwatch-watch
+TimeoutStartSec=90
+NoNewPrivileges=yes
+Nice=10

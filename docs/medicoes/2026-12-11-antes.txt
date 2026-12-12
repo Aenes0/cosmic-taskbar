@@ -1,0 +1,28 @@
+carga: ligada por 240s (32 lacos de CPU, nice -8 na metade; 16384 MiB de memoria). Parar: scripts/carga.sh stop
+carga-cpu: active
+carga-mem: active
+menu_abre: n=50 p50_us=16410 p95_us=27640 max_us=110073
+menu_fecha: n=50 p50_us=16703 p95_us=35211 max_us=45577
+socket_hideall: n=50 p50_us=175 p95_us=1057 max_us=1544
+VmSwap_kB=17072 pid=2386 cmd=/home/alexandre/.local/bin/cosmic-taskbar central --clipboard 
+VmSwap_kB=1852 pid=2387 cmd=/home/alexandre/.local/bin/cosmic-taskbar central --notifications 
+VmSwap_kB=2164 pid=2394 cmd=/home/alexandre/.local/bin/cosmic-taskbar logi 
+VmSwap_kB=6320 pid=3464 cmd=/home/alexandre/.local/bin/cosmic-taskbar central --corner 
+VmSwap_kB=9044 pid=3465 cmd=/home/alexandre/.local/bin/cosmic-taskbar central --monitor 
+VmSwap_kB=5996 pid=3468 cmd=/home/alexandre/.local/bin/cosmic-taskbar start 
+VmSwap_kB=13688 pid=3469 cmd=/home/alexandre/.local/bin/cosmic-taskbar taskbar 
+VmSwap_kB=20600 pid=7553 cmd=/home/alexandre/.local/bin/cosmic-taskbar --taskbar-popups 
+VmSwap_kB=5644 pid=351122 cmd=/home/alexandre/.local/bin/cosmic-taskbar --menu 
+VmSwap_kB=0 pid=504322 cmd=/home/alexandre/.local/bin/cosmic-taskbar central --panels 
+VmSwap_kB=6260 pid=571130 cmd=/home/alexandre/.local/bin/cosmic-taskbar central --corner 
+VmSwap_kB=5492 pid=571134 cmd=/home/alexandre/.local/bin/cosmic-taskbar central --monitor 
+VmSwap_kB=6192 pid=571136 cmd=/home/alexandre/.local/bin/cosmic-taskbar start 
+VmSwap_kB=13856 pid=571139 cmd=/home/alexandre/.local/bin/cosmic-taskbar taskbar 
+VmSwap_kB=6120 pid=1000736 cmd=/home/alexandre/.local/bin/cosmic-taskbar central --corner 
+VmSwap_kB=5452 pid=1000738 cmd=/home/alexandre/.local/bin/cosmic-taskbar central --monitor 
+VmSwap_kB=6108 pid=1000740 cmd=/home/alexandre/.local/bin/cosmic-taskbar start 
+VmSwap_kB=13704 pid=1000742 cmd=/home/alexandre/.local/bin/cosmic-taskbar taskbar 
+VmSwap_kB=0 pid=1028671 cmd=/home/alexandre/.local/bin/cosmic-taskbar switcher 
+VmSwap_kB=480 pid=1042699 cmd=/bin/bash -c source /home/alexandre/.claude/shell-snapshots/snapshot-bash-1796956312873-3olr67.sh 2>/dev/null || true && \builtin shopt -u extglob 2>/dev/null || true && { \builtin unalias -- 'which'; \builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'mkdir -p docs/medicoes && flatpak-spawn --host sh -c '"'"'cd /home/alexandre/Projetos/cosmic-taskbar && trap "sh scripts/carga.sh stop >/dev/null 2>&1" EXIT; sh scripts/carga.sh start --segundos 240 2>&1 | tail -3; sleep 5; sh scripts/carga.sh status 2>&1 | tail -3; sh scripts/medir-antes.sh 2>&1 | tail -30'"'"' | tee docs/medicoes/2026-12-11-antes.txt; flatpak-spawn --host sh -c '"'"'cd /home/alexandre/Projetos/cosmic-taskbar && sh scripts/carga.sh status'"'"' 2>&1 | tail -2' < /dev/null && pwd -P >| /run/user/1000/app/com.anthropic.ClaudeDesktop/claude-e18d-cwd 
+VmSwap_kB=260 pid=1042701 cmd=flatpak-spawn --host sh -c cd /home/alexandre/Projetos/cosmic-taskbar && trap "sh scripts/carga.sh stop >/dev/null 2>&1" EXIT; sh scripts/carga.sh start --segundos 240 2>&1 | tail -3; sleep 5; sh scripts/carga.sh status 2>&1 | tail -3; sh scripts/medir-antes.sh 2>&1 | tail -30 
+VmSwap_kB=184 pid=1042706 cmd=sh -c cd /home/alexandre/Projetos/cosmic-taskbar && trap "sh scripts/carga.sh stop >/dev/null 2>&1" EXIT; sh scripts/carga.sh start --segundos 240 2>&1 | tail -3; sleep 5; sh scripts/carga.sh status 2>&1 | tail -3; sh scripts/medir-antes.sh 2>&1 | tail -30 

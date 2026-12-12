@@ -190,7 +190,7 @@ impl App {
                                     background: Some(cosmic::iced::Background::Color(accent.base.into())),
                                     text_color: Some(crate::central::widgets::readable(accent.on, accent.base)),
                                     border: cosmic::iced::Border {
-                                        radius: 11.0.into(),
+                                        radius: crate::shared::design::tokens::RADIUS_CHIP.into(),
                                         ..Default::default()
                                     },
                                     ..Default::default()

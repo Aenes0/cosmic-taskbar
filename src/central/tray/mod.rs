@@ -1,21 +1,15 @@
 // Copyright 2023 System76 <info@system76.com>, 2026 Aenes0
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The tray, as on Windows 11: background apps (StatusNotifierItem) on the
-//! bar, the ones not chosen in a box under a ^; dragging picks which show.
-//! Its own applet, by the same program (a fork of cosmic-applet-status-area).
+//! The tray, as on Windows 11: background apps (StatusNotifierItem) in the Central's corner. What
+//! is left of the standalone applet (a fork of cosmic-applet-status-area, which was never
+//! installed) is what the Central uses: the watcher and the items' subscriptions, the config and
+//! the items' menu.
 
 pub(crate) mod components;
 pub(crate) mod config;
-mod dnd;
 mod identity;
-mod layout;
 pub(crate) mod subscriptions;
 
-/// The id it had as its own program: the panel's entry and the config keep it.
+/// The id it had as its own program: the config keeps it.
 pub const APP_ID: &str = "io.github.Aenes0.CosmicTray";
-
-pub fn run() -> cosmic::iced::Result {
-    tracing::info!("Starting tray applet with version {}", env!("CARGO_PKG_VERSION"));
-    cosmic::applet::run::<components::app::App>(())
-}

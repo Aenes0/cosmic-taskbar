@@ -36,13 +36,13 @@ pub(super) fn optional_view(app: &ControlPanel) -> Element<'_, Message> {
     let switcher_btn = if opt.switcher_active {
         row::button(
             "Reiniciar",
-            Message::RestartUserUnit("cosmic-switcher.service"),
+            Message::RestartUserUnit("cosmic-taskbar-shell.service"),
             BtnStyle::Normal,
         )
     } else if opt.switcher_installed {
         row::button(
             "Habilitar",
-            Message::EnableUserUnit("cosmic-switcher.service"),
+            Message::EnableUserUnit("cosmic-taskbar-shell.service"),
             BtnStyle::Primary,
         )
     } else {

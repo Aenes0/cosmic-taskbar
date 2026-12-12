@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""portwatch-watch — avisa (pelo daemon de notificações do cosmic-taskbar) quando o
+cenário do https://portwatch-vi.xyz/ muda: notícia nova, tier/estágio/líder do ranking,
+entrada nova no log "changes" ou recado fixado. Clicar no cartão abre o site.
+
+Uso:
+  portwatch-watch            checa uma vez (o timer systemd roda a cada 5 min)
+  portwatch-watch --avisar TÍTULO CORPO
+                             mostra o cartão e espera o clique (rodado via systemd-run)
+
+Estado: $XDG_STATE_HOME/portwatch-watch/state.json  (apague para refazer a linha de base)
+Testes: python3 -I -m unittest discover -s ~/.local/share/portwatch-watch
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SITE = "https://portwatch-vi.xyz/"
+TRACKER_URL = SITE + "data/tracker.json"
+PINNED_URL = SITE + "data/pinned.json"
+FAVICON_URL = SITE + "assets/img/favicon.svg"
+APP_NAME = "PortWatch VI"
+FALLBACK_ICON = "web-browser"
+USER_AGENT = "portwatch-watch/1.0 (+local desktop notifier)"
+HTTP_TIMEOUT_S = 20
+MAX_LINES = 5
+WAIT_MAX = "1d"  # o cartão fica na Central; depois de 1 dia o ajudante desiste
+
+STAGES = ("loads", "boots", "menu", "ingame")
+STAGE_LABEL = {
+    "": "nada",
+    "loads": "carrega",
+    "boots": "inicia",
+    "menu": "menu",
+    "ingame": "em jogo",
+    "fps": "com FPS",
+}
+CATEGORY_ORDER = {"news": 0, "rank": 1, "pinned": 2, "headline": 3, "tools": 4, "log": 5}
+SCOUT_PREFIX = "Scout spotted "  # uma linha por repo candidato: agrupadas num só item
+SCOUT_NAMES_MAX = 3
+
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "portwatch-watch"
+)
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+ICON_FILE = os.path.join(STATE_DIR, "favicon.svg")
+
+
+def log(msg):
+    print(f"portwatch-watch: {msg}", file=sys.stderr)
+
+
+# ---------- lógica pura (testada) ----------
+
+def stage(gta):
+    """Estágio mais avançado *completo* (valor >= 1); qualquer FPS > 0 vira 'fps'."""
+    if not isinstance(gta, dict):
+        return ""
+    if (gta.get("fps") or 0) > 0:
+        return "fps"
+    best = ""
+    for key in STAGES:
+        if (gta.get(key) or 0) >= 1:
+            best = key
+    return best
+
+
+def _list(obj, key):
+    value = obj.get(key, [])
+    if not isinstance(value, list):
+        raise ValueError(f"tracker.json: '{key}' não é lista")
+    return [item for item in value if isinstance(item, dict)]
+
+
+def progress(gta):
+    """Valores numéricos de cada estágio (0–1) e a nota de FPS."""
+    if not isinstance(gta, dict):
+        return {}
+    out = {}
+    for key in (*STAGES, "fps"):
+        value = gta.get(key) or 0
+        out[key] = float(value) if isinstance(value, (int, float)) else 0.0
+    return out
+
+
+def snapshot(tracker, pinned):
+    """Reduz os JSONs do site ao que importa para comparar."""
+    if not isinstance(tracker, dict):
+        raise ValueError("tracker.json não é um objeto")
+    history = _list(tracker, "history")
+    pinned = pinned if isinstance(pinned, dict) else {}
+    return {
+        "news": {str(n.get("id")): str(n.get("title", "")) for n in _list(tracker, "news")},
+        "efforts": {
+            str(e.get("id")): {
+                "name": str(e.get("name") or e.get("id")),
+                "tier": str(e.get("tier", "")),
+                "stage": stage(e.get("gta")),
+                "progress": progress(e.get("gta")),
+                "highlights": [h for h in (e.get("highlights") or []) if isinstance(h, str)],
+            }
+            for e in _list(tracker, "efforts")
+        },
+        "headlines": {
+            str(h.get("link") or h.get("title")): f"{h.get('outlet') or 'Manchete'}: {h.get('title', '')}"
+            for h in _list(tracker, "headlines")
+        },
+        "tools": {
+            str(t.get("repo") or t.get("name")): f"{t.get('name') or t.get('repo')} ({t.get('kind', '?')})"
+            for t in _list(tracker, "tools")
+        },
+        "candidates": {
+            str(c.get("repo")): {
+                "name": str(c.get("name") or c.get("repo")),
+                "substance": c.get("substance"),
+                "status": str(c.get("status", "")),
+            }
+            for c in _list(tracker, "candidates")
+        },
+        "leader": str(history[-1].get("leaderId", "")) if history else "",
+        "changes": [
+            "|".join(str(c.get(k, "")) for k in ("date", "kind", "text"))
+            for c in _list(tracker, "changes")
+        ],
+        "pinned": str(pinned.get("text", "")).strip() if pinned.get("show") else "",
+    }
+
+
+def _progress_parts(prev, cur):
+    """Mudanças parciais de progresso: 'em jogo 50% → 80%', 'FPS 4 → 6'."""
+    parts = []
+    for key in STAGES:
+        before, after = prev.get(key, 0.0), cur.get(key, 0.0)
+        if before != after:
+            parts.append(f"{STAGE_LABEL[key]} {round(before * 100)}% → {round(after * 100)}%")
+    before, after = prev.get("fps", 0.0), cur.get("fps", 0.0)
+    if before != after:
+        parts.append(f"FPS {before:g} → {after:g}")
+    return parts
+
+
+def _effort_name(snap_a, snap_b, effort_id):
+    for snap in (snap_b, snap_a):
+        if effort_id in snap["efforts"]:
+            return snap["efforts"][effort_id]["name"]
+    return effort_id
+
+
+def diff(old, new):
+    """Lista de (categoria, linha legível) do que mudou de `old` para `new`."""
+    items = []
+    for nid, title in new["news"].items():
+        if nid not in old["news"]:
+            items.append(("news", f"Notícia: {title}"))
+
+    old_e, new_e = old["efforts"], new["efforts"]
+    for eid, cur in new_e.items():
+        prev = old_e.get(eid)
+        if prev is None:
+            continue
+        if prev["tier"] != cur["tier"]:
+            items.append(("rank", f"{cur['name']}: tier {prev['tier']} → {cur['tier']}"))
+        if prev["stage"] != cur["stage"]:
+            items.append(
+                ("rank", f"{cur['name']}: {STAGE_LABEL.get(prev['stage'], prev['stage'])}"
+                         f" → {STAGE_LABEL.get(cur['stage'], cur['stage'])}")
+            )
+        elif prev.get("progress") and cur.get("progress"):
+            parts = _progress_parts(prev["progress"], cur["progress"])
+            if parts:
+                items.append(("rank", f"{cur['name']}: " + ", ".join(parts)))
+        if "highlights" in prev:
+            known = set(prev["highlights"])
+            for text in cur.get("highlights", []):
+                if text not in known:
+                    items.append(("rank", f"{cur['name']}: {text}"))
+    for eid, cur in new_e.items():
+        if eid not in old_e:
+            items.append(("rank", f"Entrou no ranking: {cur['name']}"))
+    for eid, prev in old_e.items():
+        if eid not in new_e:
+            items.append(("rank", f"Saiu do ranking: {prev['name']}"))
+    if new["leader"] and old["leader"] and new["leader"] != old["leader"]:
+        items.append(
+            ("rank", f"Novo líder: {_effort_name(old, new, new['leader'])}"
+                     f" (antes {_effort_name(old, new, old['leader'])})")
+        )
+
+    if "headlines" in old:
+        for key, text in new.get("headlines", {}).items():
+            if key not in old["headlines"]:
+                items.append(("headline", text))
+    if "tools" in old:
+        for key, text in new.get("tools", {}).items():
+            if key not in old["tools"]:
+                items.append(("tools", f"Nova ferramenta: {text}"))
+    if "candidates" in old:
+        for repo, cand in new.get("candidates", {}).items():
+            prev = old["candidates"].get(repo)
+            if prev is None:
+                items.append(
+                    ("tools", f"Novo candidato: {cand['name']} (substance {cand['substance']})")
+                )
+            elif prev["status"] != cand["status"]:
+                items.append(
+                    ("tools", f"Candidato {cand['name']}: {prev['status']} → {cand['status']}")
+                )
+
+    seen = set(old["changes"])
+    scout = []
+    for key in new["changes"]:
+        if key in seen:
+            continue
+        text = key.split("|", 2)[-1]
+        if text.startswith(SCOUT_PREFIX):
+            scout.append(text)
+        else:
+            items.append(("log", text))
+    if len(scout) == 1:
+        items.append(("log", scout[0]))
+    elif scout:
+        names = [t[len(SCOUT_PREFIX):].split(" ", 1)[0] for t in scout]
+        shown = ", ".join(names[:SCOUT_NAMES_MAX]) + (", …" if len(names) > SCOUT_NAMES_MAX else "")
+        items.append(("log", f"Scout: {len(scout)} repos novos ({shown})"))
+
+    if new["pinned"] != old["pinned"]:
+        items.append(
+            ("pinned", f"Recado fixado: {new['pinned']}" if new["pinned"] else "Recado fixado removido")
+        )
+    return items
+
+
+def message(items):
+    """(título, corpo) do cartão."""
+    ordered = sorted(items, key=lambda it: CATEGORY_ORDER.get(it[0], 9))
+    lines = [text for _, text in ordered]
+    if len(lines) == 1:
+        return lines[0], f"{APP_NAME} · clique para abrir"
+    body = lines[:MAX_LINES]
+    if len(lines) > MAX_LINES:
+        body.append(f"+{len(lines) - MAX_LINES} mais")
+    return f"{APP_NAME}: {len(lines)} novidades", "\n".join(body)
+
+
+# ---------- efeitos (rede, disco, D-Bus) ----------
+
+def fetch(url):
+    sep = "&" if "?" in url else "?"
+    req = urllib.request.Request(
+        f"{url}{sep}ts={int(time.time())}", headers={"User-Agent": USER_AGENT}
+    )
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+        return resp.read()
+
+
+def fetch_json(url):
+    return json.loads(fetch(url).decode("utf-8"))
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as err:
+        log(f"estado ilegível ({err}); refazendo a linha de base")
+        return None
+
+
+def save_state(snap):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(snap, fh, ensure_ascii=False)
+    os.replace(tmp, STATE_FILE)
+
+
+def icon():
+    if not os.path.exists(ICON_FILE):
+        try:
+            data = fetch(FAVICON_URL)
+            if b"<svg" not in data[:512]:
+                raise ValueError("favicon não é SVG")
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(ICON_FILE, "wb") as fh:
+                fh.write(data)
+        except (OSError, ValueError, urllib.error.URLError) as err:
+            log(f"sem favicon ({err}); usando ícone genérico")
+            return FALLBACK_ICON
+    return ICON_FILE
+
+
+def announce(title, body):
+    """Dispara o ajudante que espera o clique fora do cgroup do serviço do timer."""
+    cmd = [os.path.abspath(__file__), "--avisar", title, body]
+    if shutil.which("systemd-run"):
+        unit = f"portwatch-aviso-{int(time.time())}"
+        run = subprocess.run(
+            ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}",
+             f"--property=RuntimeMaxSec={WAIT_MAX}", *cmd],
+            check=False,
+        )
+        if run.returncode == 0:
+            return
+        log(f"systemd-run falhou ({run.returncode}); avisando sem esperar o clique")
+    subprocess.Popen(cmd, start_new_session=True)
+
+
+def notify_and_wait(title, body):
+    try:
+        out = subprocess.run(
+            ["notify-send", f"--app-name={APP_NAME}", f"--icon={icon()}",
+             "--action=default=Abrir", "--action=abrir=Abrir site", "--wait", title, body],
+            capture_output=True, text=True, check=False,
+        )
+    except FileNotFoundError:
+        log("notify-send não encontrado")
+        return 1
+    if out.returncode != 0:
+        log(f"notify-send falhou: {out.stderr.strip()}")
+        return 1
+    if out.stdout.strip() in ("default", "abrir"):
+        subprocess.run(["setsid", "-f", "xdg-open", SITE], check=False)
+    return 0
+
+
+def check():
+    try:
+        tracker = fetch_json(TRACKER_URL)
+    except (OSError, ValueError, urllib.error.URLError) as err:
+        log(f"não consegui ler {TRACKER_URL}: {err}")
+        return 0  # o próximo disparo do timer tenta de novo
+    try:
+        pinned = fetch_json(PINNED_URL)
+    except (OSError, ValueError, urllib.error.URLError) as err:
+        log(f"sem pinned.json ({err}); mantendo o recado anterior")
+        pinned = None
+    try:
+        new = snapshot(tracker, pinned or {})
+    except ValueError as err:
+        log(f"formato inesperado: {err}")
+        return 1
+
+    old = load_state()
+    if pinned is None and old is not None:
+        new["pinned"] = old.get("pinned", "")
+    if old is None:
+        save_state(new)
+        announce("Vigia do PortWatch VI ligado",
+                 f"{len(new['news'])} notícias e {len(new['efforts'])} esforços na linha de base")
+        return 0
+    try:
+        items = diff(old, new)
+    except (KeyError, TypeError) as err:
+        log(f"estado antigo incompatível ({err}); refazendo a linha de base")
+        save_state(new)
+        return 0
+    save_state(new)  # antes de avisar: falha no aviso não repete a mesma novidade
+    if items:
+        log(f"{len(items)} mudança(s): " + " | ".join(t for _, t in items))
+        announce(*message(items))
+    return 0
+
+
+def main(argv):
+    if len(argv) == 4 and argv[1] == "--avisar":
+        return notify_and_wait(argv[2], argv[3])
+    if len(argv) == 1:
+        return check()
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

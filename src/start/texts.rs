@@ -140,7 +140,7 @@ const PT: Texts = Texts {
     open_app: "Abrir",
     new_window: "Nova janela",
     switch_to: "Ir para a janela",
-    close_window: "Fechar janela",
+    close_window: crate::shared::texts::PT.close_window,
     open_location: "Abrir local do arquivo",
     account: "Alterar configurações da conta",
     just_now: "Agora mesmo",
@@ -178,8 +178,8 @@ const PT: Texts = Texts {
     steam_uninstaller: "Desinstalador do Steam (app {})",
     wine_uninstaller: "Desinstalador do Wine",
     app_changed: "O app mudou: abra o menu de novo",
-    untitled: "Sem título",
-    close_all_windows: "Fechar todas as janelas",
+    untitled: crate::shared::texts::PT.untitled,
+    close_all_windows: crate::shared::texts::PT.close_all_windows,
 };
 
 const EN: Texts = Texts {
@@ -230,7 +230,7 @@ const EN: Texts = Texts {
     open_app: "Open",
     new_window: "New window",
     switch_to: "Switch to window",
-    close_window: "Close window",
+    close_window: crate::shared::texts::EN.close_window,
     open_location: "Open file location",
     account: "Change account settings",
     just_now: "Just now",
@@ -268,8 +268,8 @@ const EN: Texts = Texts {
     steam_uninstaller: "Steam's uninstaller (app {})",
     wine_uninstaller: "Wine's uninstaller",
     app_changed: "The app changed: open the menu again",
-    untitled: "Untitled",
-    close_all_windows: "Close all windows",
+    untitled: crate::shared::texts::EN.untitled,
+    close_all_windows: crate::shared::texts::EN.close_all_windows,
 };
 
 pub fn texts() -> &'static Texts {
@@ -286,5 +286,21 @@ mod tests {
         assert_eq!(PT.close_all_windows, "Fechar todas as janelas");
         assert_eq!(EN.untitled, "Untitled");
         assert_eq!(EN.close_all_windows, "Close all windows");
+    }
+
+    #[test]
+    fn the_menu_says_the_common_words() {
+        assert_eq!(PT.untitled, crate::shared::texts::PT.untitled);
+        assert_eq!(PT.close_window, crate::shared::texts::PT.close_window);
+        assert_eq!(
+            PT.close_all_windows,
+            crate::shared::texts::PT.close_all_windows
+        );
+        assert_eq!(EN.untitled, crate::shared::texts::EN.untitled);
+        assert_eq!(EN.close_window, crate::shared::texts::EN.close_window);
+        assert_eq!(
+            EN.close_all_windows,
+            crate::shared::texts::EN.close_all_windows
+        );
     }
 }

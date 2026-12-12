@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::design::tokens as tok;
 
 /// The label of the view button: short on a narrow menu.
 fn view_label(view_as: &str, view_name: &str, compact: bool) -> String {
@@ -265,7 +266,7 @@ impl StartMenu {
             .class(theme::Container::custom(move |_| widget::container::Style {
                 background: Some(Background::Color(p.accent)),
                 border: iced::Border {
-                    radius: 16.0.into(),
+                    radius: tok::RADIUS_TILE.into(),
                     ..Default::default()
                 },
                 ..Default::default()

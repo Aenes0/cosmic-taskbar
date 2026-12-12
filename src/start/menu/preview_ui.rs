@@ -2,6 +2,7 @@
 
 use super::preview::{self, Effect, Event};
 use super::*;
+use crate::shell::{part::Timer, state, windows::Cmd};
 
 /// What keeps the preview from opening (or from staying open).
 #[derive(Clone, Copy, Debug, Default)]
@@ -27,19 +28,15 @@ fn bounds_inside(room_width: f32, room: f32) -> iced::Rectangle {
     iced::Rectangle::new(iced::Point::new(MARGIN, MARGIN), iced::Size::new(w, h))
 }
 
-/// The windows to ask a picture of: not already asked, and not minimized
-/// with a picture (it cannot change).
-fn thumbs_to_request(group: &[String], capturing: &HashSet<String>, minimized_with_photo: &HashSet<String>) -> Vec<String> {
-    group
-        .iter()
-        .filter(|id| !capturing.contains(*id) && !minimized_with_photo.contains(*id))
-        .cloned()
-        .collect()
+/// The windows to keep a picture of: all but the ones minimized with a picture already (it cannot
+/// change). Which of them are asked now, and which are in flight, is the shell's scheduler's.
+fn thumbs_to_request(group: &[String], minimized_with_photo: &HashSet<String>) -> Vec<String> {
+    group.iter().filter(|id| !minimized_with_photo.contains(*id)).cloned().collect()
 }
 
-/// A picture is kept only while the preview shows, for a window of the shown group.
-fn should_keep(shown: bool, group_ids: &[String], id: &str) -> bool {
-    shown && group_ids.iter().any(|g| g == id)
+/// Nothing shows: the answers still to come are stale to the shell's scheduler.
+fn stop_capture() {
+    state::get().capture.lock().unwrap_or_else(|e| e.into_inner()).hide();
 }
 
 /// Closes the preview through the state machine (never by a fresh `Hover`:
@@ -118,7 +115,6 @@ impl StartMenu {
             ?effects,
             "preview"
         );
-        PREVIEW_SHOWN.store(self.hover.is_shown(), Ordering::Relaxed);
         Task::batch(effects.into_iter().map(|fx| self.run_effect(fx)))
     }
 
@@ -130,11 +126,9 @@ impl StartMenu {
     /// Closes the preview now, with no task to wait for.
     pub(super) fn preview_close(&mut self) {
         if reset_hover(&mut self.hover).contains(&Effect::StopCapture) {
-            self.thumbs.clear();
-            self.capturing.clear();
+            stop_capture();
         }
         self.preview_hot = None;
-        PREVIEW_SHOWN.store(false, Ordering::Relaxed);
     }
 
     fn run_effect(&mut self, fx: Effect) -> app::Task<Message> {
@@ -149,8 +143,7 @@ impl StartMenu {
                 Task::none()
             }
             Effect::StopCapture => {
-                self.thumbs.clear();
-                self.capturing.clear();
+                stop_capture();
                 Task::none()
             }
         }
@@ -167,50 +160,47 @@ impl StartMenu {
         group.windows.iter().filter_map(|&i| self.windows.get(i)).map(|w| w.id.clone()).collect()
     }
 
+    /// Asks the shell for the pictures of the windows the preview shows that are due: the
+    /// scheduler never queues one twice, and one that is minimized with a picture is not asked.
     pub(super) fn request_thumbs(&mut self) {
-        let Some(tx) = &self.windows_tx else {
-            return;
+        let shared = state::get();
+        let ids = self.shown_ids();
+        let held: HashSet<String> = {
+            let store = shared.thumbs.read().unwrap_or_else(|e| e.into_inner());
+            self.windows
+                .iter()
+                .filter(|w| w.minimized && store.get(&w.id).is_some())
+                .map(|w| w.id.clone())
+                .collect()
         };
-        let held: HashSet<String> = self
-            .windows
-            .iter()
-            .filter(|w| w.minimized && self.thumbs.contains_key(&w.id))
-            .map(|w| w.id.clone())
-            .collect();
-        let ids = thumbs_to_request(&self.shown_ids(), &self.capturing, &held);
-        if ids.is_empty() {
+        let wanted = thumbs_to_request(&ids, &held);
+        let mut scheduler = shared.capture.lock().unwrap_or_else(|e| e.into_inner());
+        let due = scheduler.show(&wanted, Instant::now());
+        if due.is_empty() {
             return;
         }
-        self.capturing.extend(ids.iter().cloned());
-        if let Err(err) = tx.send(Command::Capture(ids)) {
-            // Never asked: the ids must not stay "in flight".
-            if let Command::Capture(lost) = err.0 {
-                for id in lost {
-                    self.capturing.remove(&id);
-                }
+        // The shell's window service is between restarts: nobody will answer, so none of these
+        // may stay "in flight".
+        if !shared.win_cmds.send(Cmd::Capture(due.clone())) {
+            let generation = scheduler.generation();
+            for id in &due {
+                scheduler.done(id, generation);
             }
+            tracing::debug!("the preview's captures were not sent: the window service is away");
         }
     }
 
-    pub(super) fn preview_thumb(&mut self, id: String, handle: Option<shared_card::Picture>) {
-        self.capturing.remove(&id);
-        if should_keep(self.hover.is_shown(), &self.shown_ids(), &id) {
-            toplevels::store_thumb(&mut self.thumbs, id, handle);
-        }
+    /// The picture of a window, from the shell's store. Only read while the preview shows.
+    pub(super) fn thumb_of(id: &str) -> Option<shared_card::Picture> {
+        state::get().thumbs.read().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
     }
 
-    /// Forgets the pictures and requests of windows that are gone.
-    pub(super) fn prune_thumbs(&mut self) {
-        let windows = &self.windows;
-        self.thumbs.retain(|id, _| windows.iter().any(|w| w.id == *id));
-        self.capturing.retain(|id| windows.iter().any(|w| w.id == *id));
-    }
-
-    pub(super) fn preview_subscription(&self) -> Subscription<Message> {
+    /// The preview's mouse, while it is not idle, and its refresh when `timers` ask for it.
+    pub(super) fn preview_subscription(&self, timers: &[Timer]) -> Subscription<Message> {
         if *self.hover.phase() == preview::Phase::Idle {
             return Subscription::none();
         }
-        let refresh = if self.hover.is_shown() {
+        let refresh = if timers.contains(&Timer::PreviewRefresh) {
             cosmic::iced::time::every(preview::REFRESH).map(|_| Message::PreviewRefresh)
         } else {
             Subscription::none()
@@ -218,11 +208,11 @@ impl StartMenu {
         Subscription::batch([event::listen_with(listen_mouse), refresh])
     }
 
-    pub(super) fn preview_layer(&self, p: Palette) -> Option<Element<'_, Message>> {
+    pub(super) fn preview_layer(&self) -> Option<Element<'_, Message>> {
         if !self.hover.is_shown() {
             return None;
         }
-        self.preview_card(self.hover.key()?, self.hover.anchor()?, self.preview_bounds(), p)
+        self.preview_card(self.hover.key()?, self.hover.anchor()?, self.preview_bounds())
     }
 
     /// COSMIC_START_PREVIEW=windows:<app>: opens that app's preview, once,

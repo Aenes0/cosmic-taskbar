@@ -17,7 +17,10 @@ use std::{
         unix::net::UnixStream,
     },
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -43,8 +46,9 @@ use tokio::sync::Notify;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
 use super::{
-    Store,
+    IMAGE_TYPE, Store,
     keep::{self, Formats, HISTORY_MARK, Limits},
+    reduce, thumbnail_bytes,
 };
 
 /// The service's name on the session bus.
@@ -261,10 +265,32 @@ pub async fn serve(conn: zbus::connection::Builder<'_>, service: Service) -> zbu
         .await
 }
 
-/// The process. A second one leaves without touching the history nor the
-/// clipboard: the name is taken first.
+/// The process, as a program of its own: runs the service till it ends, and
+/// leaves with how it went. A second one leaves without touching the history
+/// nor the clipboard: the name is taken first.
 pub fn main() -> ! {
-    let store = Arc::new(Store::user());
+    match run(crate::shell::supervisor::Stop::default()) {
+        Ok(()) => std::process::exit(0),
+        Err(err) => {
+            tracing::error!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The service, till `stop` is asked for (`Ok`) or something it can't go on
+/// without is lost (`Err`, with why). The D-Bus thread is told to leave and
+/// waited for on every way out, so the name is free again when this returns.
+pub fn run(stop: crate::shell::supervisor::Stop) -> Result<(), String> {
+    run_with(Arc::new(Store::user()), stop, bus)
+}
+
+/// The D-Bus thread's work, as `run_with` hands it over: the service, what to signal, where to tell
+/// how taking the name went, when to leave, and the flag that ends the loop.
+type BusWork = fn(Service, Arc<Notify>, std::sync::mpsc::Sender<Result<(), String>>, Arc<Notify>, Arc<AtomicBool>);
+
+/// `run` over a store, with the D-Bus thread's work given (a test puts a failing one there).
+fn run_with(store: Arc<Store>, stop: crate::shell::supervisor::Stop, bus: BusWork) -> Result<(), String> {
     let (requests, requested) = channel::channel::<Request>();
     // A Notify, not a channel: what's written down while a Changed is being
     // sent comes to one more Changed, which is all the applets need.
@@ -272,31 +298,59 @@ pub fn main() -> ! {
     let changes = changed.clone();
     let (named, naming) = std::sync::mpsc::channel::<Result<(), String>>();
     let service = Service { store: store.clone(), requests };
-    std::thread::spawn(move || bus(service, changes, named));
+    let gone = Arc::new(AtomicBool::new(false));
+    let leave = Arc::new(Notify::new());
+    let thread = {
+        let (leave, gone) = (leave.clone(), gone.clone());
+        std::thread::spawn(move || {
+            // A panic here is the service's to handle, not the process's: `named` and the `EndsAll` mark
+            // are dropped on the way out, so the owner sees an error (before the name: `naming` breaks;
+            // after: the loop sees `gone`) and the supervisor restarts the service.
+            if let Err(why) = crate::shell::supervisor::contain(move || bus(service, changes, named, leave, gone)) {
+                tracing::error!("clipboard: the D-Bus thread panicked: {why}");
+            }
+        })
+    };
+    let _bus = BusThread { leave, thread: Some(thread) };
     match naming.recv() {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            tracing::error!("{err}");
-            std::process::exit(1);
-        }
-        Err(_) => {
-            tracing::error!("the clipboard's D-Bus thread stopped before taking its name");
-            std::process::exit(1);
-        }
+        Ok(Err(err)) => return Err(err),
+        Err(_) => return Err("the clipboard's D-Bus thread stopped before taking its name".to_string()),
     }
+    // Told once the file is written: the applets read it again then.
+    let written = changed.clone();
+    store.on_saved(move || written.notify_one());
     store.tidy();
-    match run(store, requested, changed) {
-        Ok(never) => match never {},
-        Err(err) => {
-            tracing::error!("the clipboard lost the compositor: {err}");
-            std::process::exit(1);
+    watch(store, requested, changed, &stop, &gone).map_err(|err| format!("the clipboard lost the compositor: {err}"))
+}
+
+/// The D-Bus thread, told to leave and waited for when dropped.
+struct BusThread {
+    leave: Arc<Notify>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for BusThread {
+    fn drop(&mut self) {
+        // A stored permit: the thread leaves even if it isn't waiting yet.
+        self.leave.notify_one();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::warn!("clipboard: the D-Bus thread panicked");
         }
     }
 }
 
 /// The D-Bus side: takes the name, tells how it went, then serves and
 /// signals what the Wayland loop writes down.
-fn bus(service: Service, changes: Arc<Notify>, named: std::sync::mpsc::Sender<Result<(), String>>) {
+fn bus(
+    service: Service,
+    changes: Arc<Notify>,
+    named: std::sync::mpsc::Sender<Result<(), String>>,
+    leave: Arc<Notify>,
+    gone: Arc<AtomicBool>,
+) {
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -328,25 +382,26 @@ fn bus(service: Service, changes: Arc<Notify>, named: std::sync::mpsc::Sender<Re
             }
         };
         // From here on, this side ending in any way (the bus gone, a panic)
-        // ends the process.
-        let _ends_all = EndsAll;
+        // ends the service: the Wayland loop sees the flag.
+        let _ends_all = EndsAll(gone);
         _ = named.send(Ok(()));
         tokio::select! {
             never = signal(&iface, &changes) => match never {},
             () = closed(&conn) => tracing::error!("clipboard: the session bus went away"),
+            () = leave.notified() => {}
         }
     });
 }
 
-/// Dropped, by a return or a panic, once the name was ours: the process
-/// leaves. Left running, the Wayland loop would go on writing down copies
-/// while D-Bus activation starts a second service writing alongside it.
-struct EndsAll;
+/// Dropped, by a return or a panic, once the name was ours: the Wayland loop
+/// is told, and the service ends. Left running, the loop would go on writing
+/// down copies while D-Bus activation starts a second service writing
+/// alongside it.
+struct EndsAll(Arc<AtomicBool>);
 
 impl Drop for EndsAll {
     fn drop(&mut self) {
-        tracing::error!("clipboard: the D-Bus side stopped, and the service with it");
-        std::process::exit(1);
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -369,6 +424,15 @@ async fn closed(conn: &zbus::Connection) {
             tracing::error!("clipboard: the session bus connection broke: {err}");
             return;
         }
+    }
+}
+
+/// Runs one send off the loop: a panic in it ends only that send.
+fn write_out(mime: &str, sending: impl FnOnce() -> bool) {
+    match crate::shell::supervisor::contain(sending) {
+        Ok(true) => {}
+        Ok(false) => tracing::debug!("clipboard: {mime} not sent whole"),
+        Err(why) => tracing::warn!("clipboard: sending {mime} panicked: {why}"),
     }
 }
 
@@ -424,6 +488,37 @@ struct Read {
     formats: Formats,
 }
 
+/// A picture ready to write down: reduced, with its thumbnail made.
+struct Picture {
+    png: Vec<u8>,
+    thumbnail: Option<Vec<u8>>,
+}
+
+/// A read, and the work done on it off the loop, so what is left for the loop
+/// is writing bytes down.
+struct Back {
+    read: Read,
+    /// The primary format's picture, when that is a PNG. None for it: the
+    /// `image` crate doesn't read it, so there is nothing to write down.
+    picture: Option<Picture>,
+}
+
+impl Back {
+    /// Reduces the picture and makes its thumbnail: slow for a big one, hence
+    /// done on the reading thread.
+    fn prepare(read: Read) -> Back {
+        let picture = if read.primary.as_deref() == Some(IMAGE_TYPE) {
+            read.formats.get(IMAGE_TYPE).and_then(|png| reduce::image(png)).map(|png| {
+                let thumbnail = thumbnail_bytes(&png);
+                Picture { png, thumbnail }
+            })
+        } else {
+            None
+        };
+        Back { read, picture }
+    }
+}
+
 struct State {
     manager: ExtDataControlManagerV1,
     device: Option<ExtDataControlDeviceV1>,
@@ -440,15 +535,31 @@ struct State {
     timers: calloop::LoopHandle<'static, State>,
     store: Arc<Store>,
     changed: Arc<Notify>,
-    results: channel::Sender<Read>,
+    results: channel::Sender<Back>,
+    /// Why the loop can't go on, once the compositor says so.
+    lost: Option<String>,
 }
 
-/// The Wayland loop, till the compositor goes away.
-fn run(
+/// Sends the loop what the reading thread made of read number `read`. `work` decodes what an app
+/// sent, so a panic in it must not leave the loop waiting: the loop gets that same read back with no
+/// formats, which it counts and goes on from.
+fn deliver(results: &channel::Sender<Back>, read: u64, work: impl FnOnce() -> Back) {
+    let back = crate::shell::supervisor::contain(work).unwrap_or_else(|why| {
+        tracing::warn!("clipboard: reading a copy panicked, the read comes back empty: {why}");
+        Back { read: Read { read, primary: None, formats: Formats::new() }, picture: None }
+    });
+    _ = results.send(back);
+}
+
+/// The Wayland loop, till `stop` is asked for (`Ok`), the compositor goes
+/// away or the D-Bus side does (`Err`).
+fn watch(
     store: Arc<Store>,
     requests: channel::Channel<Request>,
     changed: Arc<Notify>,
-) -> Result<Infallible, Box<dyn std::error::Error>> {
+    stop: &crate::shell::supervisor::Stop,
+    bus_gone: &AtomicBool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // The compositor's own socket: not a WAYLAND_SOCKET handed down.
     let display = std::env::var("WAYLAND_DISPLAY")?;
     let path = if display.starts_with('/') {
@@ -463,7 +574,7 @@ fn run(
     let seat: WlSeat = globals.bind(&qh, 1..=9, ())?;
 
     let mut event_loop = calloop::EventLoop::<'static, State>::try_new()?;
-    let (results, read) = channel::channel::<Read>();
+    let (results, read) = channel::channel::<Back>();
     let mut state = State {
         device: Some(manager.get_data_device(&seat, &qh, ())),
         manager,
@@ -477,6 +588,7 @@ fn run(
         store,
         changed,
         results,
+        lost: None,
     };
     WaylandSource::new(conn, event_queue)
         .insert(event_loop.handle())
@@ -484,8 +596,8 @@ fn run(
     event_loop
         .handle()
         .insert_source(read, |event, (), state: &mut State| {
-            if let channel::Event::Msg(read) = event {
-                state.read_back(read);
+            if let channel::Event::Msg(back) = event {
+                state.read_back(back);
             }
         })
         .map_err(|err| err.error)?;
@@ -502,7 +614,16 @@ fn run(
         })
         .map_err(|err| err.error)?;
     loop {
-        event_loop.dispatch(None, &mut state)?;
+        event_loop.dispatch(Some(Duration::from_millis(500)), &mut state)?;
+        if let Some(why) = state.lost.take() {
+            return Err(why.into());
+        }
+        if bus_gone.load(Ordering::SeqCst) {
+            return Err("the clipboard's D-Bus side stopped, and the service with it".into());
+        }
+        if stop.requested() {
+            return Ok(());
+        }
     }
 }
 
@@ -549,19 +670,28 @@ impl State {
         let read = self.reads.start();
         let results = self.results.clone();
         std::thread::spawn(move || {
-            let formats = keep::read_all(pipes, primary.as_deref(), &Limits::default());
-            _ = results.send(Read { read, primary, formats });
+            deliver(&results, read, move || {
+                let formats = keep::read_all(pipes, primary.as_deref(), &Limits::default());
+                Back::prepare(Read { read, primary, formats })
+            });
         });
     }
 
-    /// A read back: written down, and kept only if it's the newest.
-    fn read_back(&mut self, read: Read) {
+    /// A read back: written down, and kept only if it's the newest. A
+    /// picture comes reduced and with its thumbnail (made on the reading
+    /// thread): the loop only writes the bytes down.
+    fn read_back(&mut self, back: Back) {
+        let Back { read, picture } = back;
         let landed = land(&mut self.reads, &mut self.keeper, read);
-        // A big PNG's thumbnail is made here, on the loop: it holds the loop
-        // for a few hundred ms. Accepted.
-        if let Some((mime, bytes)) = landed.record
-            && self.store.record(&mime, &bytes).is_some()
-        {
+        let recorded = match (landed.record, picture) {
+            (Some((mime, _)), Some(picture)) if mime == IMAGE_TYPE => {
+                self.store.record_picture(&picture.png, picture.thumbnail.as_deref())
+            }
+            (Some((mime, _)), None) if mime == IMAGE_TYPE => None,
+            (Some((mime, bytes)), _) => self.store.record(&mime, &bytes),
+            (None, _) => None,
+        };
+        if recorded.is_some() {
             self.changed.notify_one();
         }
         if landed.fresh {
@@ -648,8 +778,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
             }
             ext_data_control_device_v1::Event::Selection { id: None } => state.clipboard_emptied(),
             ext_data_control_device_v1::Event::Finished => {
-                tracing::error!("clipboard: the compositor took the seat's data device away");
-                std::process::exit(1);
+                state.lost = Some("the compositor took the seat's data device away".to_string());
             }
             // The primary selection (middle click) isn't kept; its offer is
             // let go all the same, not to pile up.
@@ -693,9 +822,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for State {
                 if let Some(bytes) = state.sources.get(&id).and_then(|formats| formats.get(&mime_type)).cloned() {
                     // Written off the loop: the other end reads at its pace.
                     std::thread::spawn(move || {
-                        if !send(fd, &bytes, Limits::default().idle) {
-                            tracing::debug!("clipboard: {mime_type} not sent whole");
-                        }
+                        write_out(&mime_type, || send(fd, &bytes, Limits::default().idle));
                     });
                 }
             }
@@ -1043,5 +1170,101 @@ mod tests {
         let second = serve(Builder::address(bus.address()).unwrap(), service()).await;
 
         assert!(matches!(second, Err(zbus::Error::NameTaken)), "{second:?}");
+    }
+
+    #[test]
+    fn a_panic_before_the_bus_thread_takes_the_name_is_an_error_not_a_hang() {
+        assert!(crate::shell::supervisor::survives_with_hook(
+            "central::clipboard::service::tests::a_panic_before_the_bus_thread_takes_the_name_is_an_error_not_a_hang",
+            || {
+                let store = Arc::new(Store::at(scratch("bus-panics")));
+
+                let result = run_with(store, crate::shell::supervisor::Stop::default(), |_, _, _, _, _| {
+                    panic!("injected: the bus thread falls before taking the name")
+                });
+
+                assert!(
+                    matches!(&result, Err(why) if why.contains("stopped before taking its name")),
+                    "the service must end with an error its supervisor restarts on: {result:?}"
+                );
+            }
+        ));
+    }
+
+    #[test]
+    fn a_panic_decoding_a_read_gives_the_loop_that_read_back_empty() {
+        assert!(crate::shell::supervisor::survives_with_hook(
+            "central::clipboard::service::tests::a_panic_decoding_a_read_gives_the_loop_that_read_back_empty",
+            || {
+                let (results, back) = calloop::channel::channel::<Back>();
+                let mut reads = Reads::default();
+                let mut keeper = Keeper::default();
+                let first = reads.start();
+                let sender = results.clone();
+                std::thread::spawn(move || deliver(&sender, first, || panic!("injected: the decoder falls")))
+                    .join()
+                    .expect("the panic must stay inside the reading thread");
+
+                let got = recv_within(&back).expect("the loop must get a result for that read");
+
+                assert_eq!(got.read.read, first);
+                assert!(got.read.formats.is_empty());
+                assert!(got.picture.is_none());
+                let landed = land(&mut reads, &mut keeper, got.read);
+                assert!(landed.fresh, "the empty result still settles the pending read");
+                assert!(!reads.pending());
+
+                // The next read goes through as always.
+                let second = reads.start();
+                let sender = results.clone();
+                std::thread::spawn(move || deliver(&sender, second, || Back { read: read_of(second, b"next"), picture: None }))
+                    .join()
+                    .unwrap();
+                let got = recv_within(&back).expect("the next read must arrive");
+                let landed = land(&mut reads, &mut keeper, got.read);
+                assert!(landed.fresh);
+                assert_eq!(landed.record.expect("the next copy is written down").1.as_slice(), b"next");
+            }
+        ));
+    }
+
+    /// The next thing the reading thread sent, or none after a while.
+    fn recv_within(back: &calloop::channel::Channel<Back>) -> Option<Back> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(got) = back.try_recv() {
+                return Some(got);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    #[test]
+    fn a_panic_sending_to_an_app_ends_only_that_send() {
+        assert!(crate::shell::supervisor::survives_with_hook(
+            "central::clipboard::service::tests::a_panic_sending_to_an_app_ends_only_that_send",
+            || {
+                let sending = std::thread::spawn(|| write_out("text/plain", || panic!("injected: the send falls")));
+
+                assert!(sending.join().is_ok(), "the panic must not leave the sending thread");
+
+                // The next send on another thread runs as usual.
+                let (mut reader, writer) = std::io::pipe().unwrap();
+                let next = std::thread::spawn(move || {
+                    write_out("text/plain", || send(OwnedFd::from(writer), b"ok", Duration::from_millis(200)));
+                });
+                let mut got = String::new();
+                std::io::Read::read_to_string(&mut reader, &mut got).unwrap();
+                next.join().unwrap();
+                assert_eq!(got, "ok");
+            }
+        ));
+    }
+
+    #[test]
+    fn only_the_old_entry_point_ends_the_process() {
+        let src = include_str!("service.rs");
+        assert_eq!(src.matches("process::exit(").count(), 2 + 1); // the two in `main`, and this line
     }
 }

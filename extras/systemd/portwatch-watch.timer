@@ -1,0 +1,11 @@
+[Unit]
+Description=Checa o PortWatch VI a cada 5 minutos
+PartOf=graphical-session.target
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=graphical-session.target

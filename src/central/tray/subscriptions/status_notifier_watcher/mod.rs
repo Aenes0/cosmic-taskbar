@@ -16,7 +16,10 @@ mod client;
 
 #[derive(Clone, Debug)]
 pub enum Event {
-    Connected(zbus::Connection),
+    /// The watcher is reachable. The connection itself stays with the event stream and the
+    /// registration task (nobody reads it from here since the standalone applet is gone), so
+    /// nothing is carried; the unit keeps `Event::Connected(_)` for the one who matches on it.
+    Connected(()),
     Registered(StatusNotifierItem),
     Unregistered(String),
     Error(String), // XXX
@@ -34,8 +37,8 @@ pub fn subscription() -> iced::Subscription<Event> {
         stream::unfold(State::NotConnected, |state| async move {
             match state {
                 State::NotConnected => match connect().await {
-                    Ok((connection, stream)) => {
-                        Some((Event::Connected(connection), State::Connected(stream)))
+                    Ok(stream) => {
+                        Some((Event::Connected(()), State::Connected(stream)))
                     }
                     Err(err) => Some((Event::Error(err.to_string()), State::Failed)),
                 },
@@ -49,7 +52,7 @@ pub fn subscription() -> iced::Subscription<Event> {
     })
 }
 
-async fn connect() -> zbus::Result<(zbus::Connection, client::EventStream)> {
+async fn connect() -> zbus::Result<client::EventStream> {
     // Connect to session dbus socket
     let connection = zbus::Connection::session().await?;
 
@@ -62,7 +65,7 @@ async fn connect() -> zbus::Result<(zbus::Connection, client::EventStream)> {
     // Connect client and listen for registered/unregistered
     let stream = client::watch(&connection).await?;
 
-    Ok((connection, stream))
+    Ok(stream)
 }
 
 /// Register with the daemon, once now and again whenever its owner changes.

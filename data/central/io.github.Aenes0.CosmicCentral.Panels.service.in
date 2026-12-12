@@ -1,4 +1,4 @@
 [D-BUS Service]
 Name=io.github.Aenes0.CosmicCentral.Panels
-Exec=@bindir@/cosmic-taskbar central --panels
-SystemdService=central-panels.service
+Exec=@bindir@/cosmic-taskbar shell
+SystemdService=cosmic-taskbar-shell.service

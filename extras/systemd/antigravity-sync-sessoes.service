@@ -1,0 +1,10 @@
+[Unit]
+Description=Sincroniza sessoes entre agy CLI e Antigravity Desktop
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 5
+ExecStart=/usr/bin/python3 %h/antigravity-migracao/sincronizar_sessoes.py
+Nice=10

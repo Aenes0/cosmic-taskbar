@@ -203,10 +203,8 @@ fn start_host(request: &Request) {
         .process_group(0)
         .spawn();
     match child {
-        // Reaped by a thread, not left a zombie.
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-        }
+        // Collected by the one reaper thread, not left a zombie.
+        Ok(child) => crate::shared::spawn::reap(child),
         Err(err) => tracing::error!("cannot start the panels' host: {err}"),
     }
 }
@@ -296,7 +294,14 @@ pub fn under_unit() -> bool {
 /// The host on the bus, for as long as it runs. Another one already there
 /// (and not to be replaced), or the name taken over by the unit's host,
 /// this one quits.
-pub(super) fn dbus_service() -> Subscription<Message> {
+///
+/// Hosted by the shell, the name and the path are served on the shell's one session connection
+/// (`shell::dbus::serve`) and nothing here ends or restarts: not being able to serve is
+/// logged, and losing the name later is the shell's to record.
+pub(super) fn dbus_service(in_shell: bool) -> Subscription<Message> {
+    if in_shell {
+        return hosted_dbus_service();
+    }
     struct Bus;
     Subscription::run_with(std::any::TypeId::of::<Bus>(), |_| {
         stream::channel(4, |mut output: mpsc::Sender<Message>| async move {
@@ -339,6 +344,21 @@ pub(super) fn dbus_service() -> Subscription<Message> {
                     _ = output.send(Message::Quit).await;
                 }
             }
+        })
+    })
+}
+
+/// The host's service as a part of the shell: no `Ready` (the shell tells systemd), no `Quit`.
+fn hosted_dbus_service() -> Subscription<Message> {
+    struct HostedBus;
+    Subscription::run_with(std::any::TypeId::of::<HostedBus>(), |_| {
+        stream::channel(4, |output: mpsc::Sender<Message>| async move {
+            if let Err(err) = crate::shell::dbus::serve(BUS_NAME, BUS_PATH, Service(output.clone())).await {
+                tracing::error!("cannot serve the panels on D-Bus: {err}");
+            }
+            // The service lives as long as the shell does; the sender stays with it.
+            let _output = output;
+            std::future::pending::<()>().await;
         })
     })
 }

@@ -1,0 +1,11 @@
+[Unit]
+Description=cosmic-taskbar: socket do shell (applets e atalhos)
+
+[Socket]
+ListenStream=%t/cosmic-taskbar/shell.sock
+SocketMode=0600
+DirectoryMode=0700
+Backlog=128
+
+[Install]
+WantedBy=sockets.target

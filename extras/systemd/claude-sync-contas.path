@@ -1,0 +1,11 @@
+[Unit]
+Description=Observa as sessoes das contas do Claude Desktop
+
+[Path]
+PathChanged=%h/.var/app/com.anthropic.ClaudeDesktop/config/Claude/claude-code-sessions/52954e32-d9af-4cac-806d-da0f59f90dee/fa77c050-a514-4bcd-b667-b7c98dd62169
+PathChanged=%h/.var/app/com.anthropic.ClaudeDesktop/config/Claude/claude-code-sessions/9fe0e4d6-3db1-452e-9c18-8bd72e925c5f/c3e07cc0-c9ca-42e3-b9f9-3c6b7d4934d4
+PathChanged=%h/.var/app/com.anthropic.ClaudeDesktop/config/Claude/claude-code-sessions/6b50603b-e916-4816-91a0-547d48bc4eef/a73d6318-3076-4385-9214-a73fddc5a2ca
+Unit=claude-sync-contas.service
+
+[Install]
+WantedBy=default.target

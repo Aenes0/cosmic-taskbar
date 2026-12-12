@@ -177,11 +177,7 @@ impl StartMenu {
 
     pub(super) fn close_windows(&mut self, ids: Vec<String>) {
         self.close_menu();
-        if let Some(tx) = &self.windows_tx {
-            for id in ids {
-                _ = tx.send(Command::Close(id));
-            }
-        }
+        shell_feed::window_command(crate::shell::windows::Cmd::CloseMany(ids));
     }
 
     /// The title and lines of a group's little menu; `None` if it is gone.

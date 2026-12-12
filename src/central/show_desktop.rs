@@ -1,45 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Windows' "show desktop": a thin button at the bar's very end; a click
-//! minimizes every window, the next brings back those, the one in front
-//! last. Resting on it half a second only peeks: the windows come back as
-//! the pointer leaves, unless a click pinned them. Its own applet, by the
-//! same program, put after the clock.
+//! minimizes the windows of its own screen, the next brings back those, the
+//! one in front last. Resting on it a moment (the pointer still) only peeks:
+//! the windows come back as the pointer leaves, by any edge, unless a click
+//! pinned them. Nothing of a peek is kept: each visit starts afresh. Its own
+//! applet, by the same program, put after the clock. It opens no Wayland
+//! connection: the windows are the shell's, which it asks with
+//! `AppletCmd::ShowDesktopOn`.
 
 use cosmic::{
     Element, Task, app,
-    cctk::{
-        self,
-        cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1,
-        sctk::{
-            self,
-            reexports::{calloop, calloop_wayland_source::WaylandSource},
-            registry::{ProvidesRegistryState, RegistryState},
-        },
-        toplevel_info::{ToplevelInfoHandler, ToplevelInfoState},
-        toplevel_management::{ToplevelManagerHandler, ToplevelManagerState},
-        wayland_client::{Connection, QueueHandle, WEnum, globals::registry_queue_init},
-        wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
-    },
-    iced::{
-        self, Length, Subscription,
-        futures::{self, SinkExt, channel::mpsc},
-        stream,
-    },
-    theme,
-    widget,
+    iced::{self, Length, Subscription},
+    theme, widget,
+};
+
+use crate::shell::{
+    client::{self, ClientEvent, ClientHandle},
+    proto::{AppletCmd, Client, Hello, PROTO_VERSION, ShowDesktopAction},
 };
 
 pub const APP_ID: &str = "io.github.Aenes0.CosmicCentral.ShowDesktop";
 
 #[derive(Clone, Debug)]
 pub enum Message {
-    Ready(calloop::channel::Sender<Action>),
+    /// The shell connection: standing alone it gives the handle the commands go through.
+    Shell(ClientEvent),
+    /// What to ask the shell; the embedding applet takes it, standing alone nothing does.
+    Send(AppletCmd),
     Click,
     Enter,
     Leave,
     /// The pointer came to or left a window; ours only counts.
     Hover(cosmic::iced::window::Id, bool),
+    /// The pointer moved on the button: from its `mouse_area` in a corner (no window), from the
+    /// window standing alone.
+    Moved(Option<cosmic::iced::window::Id>, cosmic::iced::Point),
     PeekTimer(u64),
     /// The left button pressed on a window: the bar's own, ours. Taken from
     /// the window, as a button may miss it not knowing where the pointer is.
@@ -47,17 +43,19 @@ pub enum Message {
     None,
 }
 
-#[derive(Default)]
 pub struct ShowDesktop {
     core: app::Core,
-    tx: Option<calloop::channel::Sender<Action>>,
+    hello: Hello,
+    /// Standing alone only; embedded, the embedding applet holds the link.
+    shell: Option<ClientHandle>,
     peek: Peek,
     /// Embedded in a bigger applet: the pointer comes from a `mouse_area`
     /// around the button, not from the window.
     corner: bool,
 }
 
-/// What a window event means to us; in the corner the window is not ours.
+/// What a window event means to us; in the corner the window is not ours, and only the pointer
+/// leaving its surface counts: leaving by the edge never reaches the area's `on_exit`.
 fn window_event(
     corner: bool,
     event: &cosmic::iced::Event,
@@ -65,10 +63,13 @@ fn window_event(
 ) -> Option<Message> {
     use cosmic::iced::{Event, mouse};
     if corner {
-        return None;
+        return matches!(event, Event::Mouse(mouse::Event::CursorLeft)).then_some(Message::Leave);
     }
     match event {
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => Some(Message::Press(id)),
+        Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Some(Message::Moved(Some(id), *position))
+        }
         // The applet's window is the button itself, so the pointer
         // entering or leaving it is the pointer on the button.
         Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(id, true)),
@@ -92,6 +93,7 @@ impl ShowDesktop {
         // mouse_area would never see it, the button takes it.
         widget::mouse_area(self.button().on_press_down(Message::Click))
             .on_enter(Message::Enter)
+            .on_move(|point| Message::Moved(None, point))
             .on_exit(Message::Leave)
             .into()
     }
@@ -120,13 +122,24 @@ impl ShowDesktop {
 }
 
 impl ShowDesktop {
-    fn send(&self, action: Action) {
-        if action == Action::None {
-            return;
+    /// Asks the shell for what the peek decided: through the embedding applet in a corner, by
+    /// the connection of its own standing alone.
+    fn send(&self, action: Action) -> app::Task<Message> {
+        let Some(action) = action else {
+            return Task::none();
+        };
+        let Some(cmd) = command(action, &self.hello.output) else {
+            tracing::warn!("show desktop: no output known, {action:?} dropped");
+            return Task::none();
+        };
+        if self.corner {
+            return Task::done(cosmic::action::app(Message::Send(cmd)));
         }
-        if let Some(tx) = &self.tx {
-            _ = tx.send(action);
+        match &self.shell {
+            Some(handle) => handle.send(cmd),
+            None => tracing::warn!("show desktop: no connection to the shell yet, {action:?} dropped"),
         }
+        Task::none()
     }
 }
 
@@ -140,7 +153,15 @@ impl cosmic::Application for ShowDesktop {
         // See-through, but no blur behind: the theme stays transparent while any
         // kind is set, and only layer surfaces, which there are none of here, blur.
         core.set_auto_blur(cosmic::core::Auto::System.into());
-        (Self { core, tx: None, peek: Peek::default(), corner: false }, Task::none())
+        let hello = Hello {
+            version: PROTO_VERSION,
+            client: Client::Corner,
+            output: std::env::var("COSMIC_PANEL_OUTPUT").unwrap_or_default(),
+            pid: std::process::id(),
+            env: client::own_env(),
+        };
+        let app = Self { core, hello, shell: None, peek: Peek::default(), corner: false };
+        (app, Task::none())
     }
 
     fn core(&self) -> &app::Core {
@@ -157,7 +178,9 @@ impl cosmic::Application for ShowDesktop {
 
     fn update(&mut self, message: Message) -> app::Task<Message> {
         match message {
-            Message::Ready(tx) => self.tx = Some(tx),
+            Message::Shell(ClientEvent::Ready(handle)) => self.shell = Some(handle),
+            // The connection keeps itself up; commands wait in its outbox meanwhile.
+            Message::Shell(_) => {}
             Message::Press(id) => {
                 if Some(id) == self.core.main_window_id() {
                     return self.update(Message::Click);
@@ -170,26 +193,30 @@ impl cosmic::Application for ShowDesktop {
             }
             Message::Enter => {
                 if let Some(seq) = self.peek.enter() {
-                    // The only timer there is: one, when the pointer comes in.
-                    return Task::future(async move {
-                        tokio::time::sleep(PEEK_DELAY).await;
-                        cosmic::action::app(Message::PeekTimer(seq))
-                    });
+                    return peek_timer(seq);
+                }
+            }
+            Message::Moved(id, point) => {
+                if id.is_none_or(|id| Some(id) == self.core.main_window_id())
+                    && let Some(seq) = self.peek.moved(point.x, point.y)
+                {
+                    return peek_timer(seq);
                 }
             }
             Message::PeekTimer(seq) => {
                 let action = self.peek.timer(seq);
-                self.send(action);
+                return self.send(action);
             }
             Message::Leave => {
                 let action = self.peek.leave();
-                self.send(action);
+                return self.send(action);
             }
             Message::Click => {
                 let action = self.peek.click();
-                self.send(action);
+                return self.send(action);
             }
-            Message::None => {}
+            // Only the embedding applet acts on it; reaching here changes nothing.
+            Message::Send(_) | Message::None => {}
         }
         Task::none()
     }
@@ -197,23 +224,16 @@ impl cosmic::Application for ShowDesktop {
     fn subscription(&self) -> Subscription<Message> {
         // `listen_with` takes a plain fn, so the mode picks which one.
         let press = if self.corner {
-            Subscription::none()
+            cosmic::iced::event::listen_with(|event, _, id| window_event(true, &event, id))
         } else {
             cosmic::iced::event::listen_with(|event, _, id| window_event(false, &event, id))
         };
-        let wayland = Subscription::run_with(std::any::TypeId::of::<Message>(), |_| {
-            stream::channel(4, |mut output: mpsc::Sender<Message>| async move {
-                let (tx, rx) = calloop::channel::channel::<Action>();
-                _ = output.send(Message::Ready(tx)).await;
-                std::thread::spawn(move || {
-                    if let Err(err) = run(rx) {
-                        tracing::warn!("show desktop stopped: {err}");
-                    }
-                });
-                futures::future::pending::<()>().await;
-            })
-        });
-        Subscription::batch([press, wayland])
+        let shell = if self.corner {
+            Subscription::none()
+        } else {
+            client::subscription(self.hello.clone()).map(Message::Shell)
+        };
+        Subscription::batch([press, shell])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -221,16 +241,27 @@ impl cosmic::Application for ShowDesktop {
     }
 }
 
-/// What the peek asks the window thread to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    None,
-    Hide,
-    Restore,
-}
+/// What the peek asks the shell to do, if anything.
+type Action = Option<ShowDesktopAction>;
 
 /// How long the pointer must rest on the button before the peek.
-const PEEK_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+const PEEK_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// How far (in pixels) the pointer may drift from where it rested before the wait starts over.
+const REST_SLOP: f32 = 4.0;
+
+/// The one timer there is: it runs from the pointer coming in, or from it last moving.
+fn peek_timer(seq: u64) -> app::Task<Message> {
+    Task::future(async move {
+        tokio::time::sleep(PEEK_DELAY).await;
+        cosmic::action::app(Message::PeekTimer(seq))
+    })
+}
+
+/// What to tell the shell: always about this button's own output, so none without one.
+fn command(action: ShowDesktopAction, output: &str) -> Option<AppletCmd> {
+    (!output.is_empty()).then(|| AppletCmd::ShowDesktopOn { action, output: output.to_owned() })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
@@ -244,11 +275,14 @@ enum Phase {
     Pinned,
 }
 
-/// The peek as a pure machine: each event says what to do next.
+/// The peek as a pure machine: each event says what to do next. Nothing outlives a visit: leaving
+/// (by any way) while peeking brings the windows back, and the next entry waits afresh.
 #[derive(Debug, Default)]
 struct Peek {
     phase: Phase,
     seq: u64,
+    /// Where the pointer rested when the wait began (or last restarted).
+    anchor: Option<(f32, f32)>,
 }
 
 impl Peek {
@@ -258,6 +292,26 @@ impl Peek {
             return None;
         }
         self.seq += 1;
+        self.anchor = None;
+        self.phase = Phase::Waiting(self.seq);
+        Some(self.seq)
+    }
+
+    /// Pointer moved to `(x, y)` on the button; the generation of the new timer if the move was
+    /// far enough from where it rested for the wait to start over (the old timer is then stale).
+    fn moved(&mut self, x: f32, y: f32) -> Option<u64> {
+        if !matches!(self.phase, Phase::Waiting(_)) {
+            return None;
+        }
+        let Some((ax, ay)) = self.anchor else {
+            self.anchor = Some((x, y));
+            return None;
+        };
+        if (x - ax).hypot(y - ay) <= REST_SLOP {
+            return None;
+        }
+        self.seq += 1;
+        self.anchor = Some((x, y));
         self.phase = Phase::Waiting(self.seq);
         Some(self.seq)
     }
@@ -265,39 +319,36 @@ impl Peek {
     /// A timer of generation `seq` fired.
     fn timer(&mut self, seq: u64) -> Action {
         if self.phase != Phase::Waiting(seq) {
-            return Action::None;
+            return None;
         }
         self.phase = Phase::Peeking;
-        Action::Hide
+        Some(ShowDesktopAction::Peek)
     }
 
     fn leave(&mut self) -> Action {
         match self.phase {
             Phase::Waiting(_) => {
                 self.phase = Phase::Idle;
-                Action::None
+                None
             }
             Phase::Peeking => {
                 self.phase = Phase::Idle;
-                Action::Restore
+                Some(ShowDesktopAction::Unpeek)
             }
-            Phase::Idle | Phase::Pinned => Action::None,
+            Phase::Idle | Phase::Pinned => None,
         }
     }
 
     fn click(&mut self) -> Action {
         match self.phase {
-            Phase::Idle | Phase::Waiting(_) => {
+            // A click while peeking pins what the peek hid (the shell turns it into the pinned list).
+            Phase::Idle | Phase::Waiting(_) | Phase::Peeking => {
                 self.phase = Phase::Pinned;
-                Action::Hide
-            }
-            Phase::Peeking => {
-                self.phase = Phase::Pinned;
-                Action::None
+                Some(ShowDesktopAction::Hide)
             }
             Phase::Pinned => {
                 self.phase = Phase::Idle;
-                Action::Restore
+                Some(ShowDesktopAction::Restore)
             }
         }
     }
@@ -306,6 +357,7 @@ impl Peek {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ShowDesktopAction::{Hide, Peek as PeekIt, Restore, Unpeek};
 
     fn press() -> cosmic::iced::Event {
         cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::ButtonPressed(
@@ -313,38 +365,80 @@ mod tests {
         ))
     }
 
+    fn mouse(event: cosmic::iced::mouse::Event) -> cosmic::iced::Event {
+        cosmic::iced::Event::Mouse(event)
+    }
+
+    /// A pointer that came in and rested at (10, 10): the timer of the wait it started.
+    fn waiting() -> (Peek, u64) {
+        let mut p = Peek::default();
+        let seq = p.enter().expect("timer");
+        assert_eq!(p.moved(10.0, 10.0), None, "the first move only marks where it rests");
+        (p, seq)
+    }
+
+    fn peeking() -> Peek {
+        let (mut p, seq) = waiting();
+        assert_eq!(p.timer(seq), Some(PeekIt));
+        p
+    }
+
     #[test]
-    fn corner_ignores_window_press_and_hover() {
+    fn corner_ignores_window_press_enter_and_motion() {
         let id = cosmic::iced::window::Id::unique();
-        let enter = cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::CursorEntered);
-        let leave = cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::CursorLeft);
+        let at = cosmic::iced::Point::new(3.0, 3.0);
         assert!(window_event(true, &press(), id).is_none());
-        assert!(window_event(true, &enter, id).is_none());
-        assert!(window_event(true, &leave, id).is_none());
+        assert!(window_event(true, &mouse(cosmic::iced::mouse::Event::CursorEntered), id).is_none());
+        assert!(window_event(true, &mouse(cosmic::iced::mouse::Event::CursorMoved { position: at }), id).is_none());
+    }
+
+    /// Was: the corner ignored `CursorLeft` too (`window_event(true, ..)` gave None), so a pointer
+    /// leaving the surface by its edge never ended the peek: the windows stayed hidden.
+    #[test]
+    fn corner_takes_the_pointer_leaving_the_surface_as_leave() {
+        let id = cosmic::iced::window::Id::unique();
+        let left = mouse(cosmic::iced::mouse::Event::CursorLeft);
+        assert!(matches!(window_event(true, &left, id), Some(Message::Leave)));
+        // ... which, while peeking, asks for the windows back.
+        let mut p = peeking();
+        assert_eq!(p.leave(), Some(Unpeek));
+    }
+
+    #[test]
+    fn leave_from_the_surface_does_nothing_when_idle_or_pinned() {
+        let mut idle = Peek::default();
+        assert_eq!(idle.leave(), None);
+        let mut pinned = Peek::default();
+        pinned.click();
+        assert_eq!(pinned.leave(), None);
+        assert_eq!(pinned.phase, Phase::Pinned);
     }
 
     #[test]
     fn alone_still_converts_window_events() {
         let id = cosmic::iced::window::Id::unique();
-        let enter = cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::CursorEntered);
+        let enter = mouse(cosmic::iced::mouse::Event::CursorEntered);
+        let at = cosmic::iced::Point::new(3.0, 4.0);
+        let moved = mouse(cosmic::iced::mouse::Event::CursorMoved { position: at });
         assert!(matches!(window_event(false, &press(), id), Some(Message::Press(i)) if i == id));
         assert!(matches!(window_event(false, &enter, id), Some(Message::Hover(i, true)) if i == id));
+        assert!(matches!(window_event(false, &moved, id), Some(Message::Moved(Some(i), p)) if i == id && p == at));
     }
 
     #[test]
-    fn enter_then_timer_hides() {
+    fn enter_then_timer_peeks() {
         let mut p = Peek::default();
         let seq = p.enter().expect("timer");
-        assert_eq!(p.timer(seq), Action::Hide);
+        assert_eq!(p.timer(seq), Some(PeekIt));
         assert_eq!(p.phase, Phase::Peeking);
     }
 
     #[test]
-    fn leave_before_timer_cancels() {
+    fn a_quick_pass_sends_nothing_and_its_late_timer_is_stale() {
         let mut p = Peek::default();
         let seq = p.enter().unwrap();
-        assert_eq!(p.leave(), Action::None);
-        assert_eq!(p.timer(seq), Action::None);
+        assert_eq!(p.leave(), None);
+        assert_eq!(p.timer(seq), None);
         assert_eq!(p.phase, Phase::Idle);
     }
 
@@ -355,173 +449,144 @@ mod tests {
         p.leave();
         let new = p.enter().unwrap();
         assert_ne!(old, new);
-        assert_eq!(p.timer(old), Action::None);
-        assert_eq!(p.timer(new), Action::Hide);
+        assert_eq!(p.timer(old), None);
+        assert_eq!(p.timer(new), Some(PeekIt));
     }
 
     #[test]
-    fn leave_while_peeking_restores() {
-        let mut p = Peek::default();
-        let seq = p.enter().unwrap();
-        p.timer(seq);
-        assert_eq!(p.leave(), Action::Restore);
+    fn moving_more_than_the_slop_restarts_the_wait_and_the_old_timer_is_stale() {
+        let (mut p, old) = waiting();
+        let new = p.moved(10.0 + REST_SLOP + 0.5, 10.0).expect("restarted");
+        assert_ne!(old, new);
+        assert_eq!(p.timer(old), None, "the old timer no longer fires");
+        assert_eq!(p.timer(new), Some(PeekIt));
+    }
+
+    #[test]
+    fn moving_no_more_than_the_slop_does_not_restart_the_wait() {
+        let (mut p, seq) = waiting();
+        assert_eq!(p.moved(10.0 + REST_SLOP, 10.0), None);
+        assert_eq!(p.moved(10.0, 10.0 - REST_SLOP), None);
+        assert_eq!(p.moved(12.0, 12.0), None, "2.8 px away, diagonally");
+        assert_eq!(p.timer(seq), Some(PeekIt), "the first timer still stands");
+    }
+
+    #[test]
+    fn the_slop_is_measured_from_where_it_last_rested_not_from_the_last_move() {
+        let (mut p, _) = waiting();
+        // Creeping by 3 px at a time drifts away from the resting point: the second step restarts.
+        assert_eq!(p.moved(13.0, 10.0), None);
+        let seq = p.moved(16.0, 10.0).expect("6 px from where it rested");
+        // The new resting point is where it restarted.
+        assert_eq!(p.moved(18.0, 10.0), None);
+        assert_eq!(p.timer(seq), Some(PeekIt));
+    }
+
+    #[test]
+    fn moving_outside_a_wait_never_starts_one() {
+        let mut idle = Peek::default();
+        assert_eq!(idle.moved(1.0, 1.0), None);
+        assert_eq!(idle.moved(99.0, 99.0), None);
+        assert_eq!(idle.phase, Phase::Idle);
+        let mut p = peeking();
+        assert_eq!(p.moved(99.0, 99.0), None);
+        assert_eq!(p.phase, Phase::Peeking);
+        let mut pinned = Peek::default();
+        pinned.click();
+        assert_eq!(pinned.moved(99.0, 99.0), None);
+        assert_eq!(pinned.phase, Phase::Pinned);
+    }
+
+    #[test]
+    fn leave_while_peeking_unpeeks() {
+        let mut p = peeking();
+        assert_eq!(p.leave(), Some(Unpeek));
         assert_eq!(p.phase, Phase::Idle);
     }
 
     #[test]
+    fn nothing_of_a_peek_is_kept_the_next_entry_waits_afresh() {
+        let mut p = peeking();
+        p.leave();
+        let seq = p.enter().expect("a new wait");
+        assert_eq!(p.phase, Phase::Waiting(seq));
+        // Nothing is hidden until its own timer, and the first move re-marks the resting point.
+        assert_eq!(p.moved(50.0, 50.0), None);
+        assert_eq!(p.timer(seq), Some(PeekIt));
+    }
+
+    /// Was: a click while peeking sent nothing (the old peek had hidden everything itself); now the
+    /// shell keeps the peek's windows apart per output, so the click says Hide and it pins them.
+    #[test]
     fn click_while_peeking_pins_and_leave_keeps_hidden() {
-        let mut p = Peek::default();
-        let seq = p.enter().unwrap();
-        p.timer(seq);
-        assert_eq!(p.click(), Action::None);
+        let mut p = peeking();
+        assert_eq!(p.click(), Some(Hide));
         assert_eq!(p.phase, Phase::Pinned);
-        assert_eq!(p.leave(), Action::None);
+        assert_eq!(p.leave(), None, "leaving after the click restores nothing");
         assert_eq!(p.phase, Phase::Pinned);
     }
 
     #[test]
-    fn click_when_pinned_restores() {
-        let mut p = Peek::default();
-        let seq = p.enter().unwrap();
-        p.timer(seq);
+    fn click_again_after_pinning_restores() {
+        let mut p = peeking();
         p.click();
-        assert_eq!(p.click(), Action::Restore);
+        assert_eq!(p.click(), Some(Restore));
         assert_eq!(p.phase, Phase::Idle);
     }
 
     #[test]
     fn enter_when_pinned_does_nothing() {
         let mut p = Peek::default();
-        assert_eq!(p.click(), Action::Hide);
+        assert_eq!(p.click(), Some(Hide));
         assert_eq!(p.phase, Phase::Pinned);
         assert_eq!(p.enter(), None);
-        assert_eq!(p.leave(), Action::None);
+        assert_eq!(p.leave(), None);
         assert_eq!(p.phase, Phase::Pinned);
     }
 
     #[test]
-    fn click_without_peek_hides_and_pins() {
+    fn click_without_peek_hides_and_pins_and_another_click_restores() {
         let mut p = Peek::default();
-        assert_eq!(p.click(), Action::Hide);
+        assert_eq!(p.click(), Some(Hide));
+        assert_eq!(p.phase, Phase::Pinned);
+        assert_eq!(p.click(), Some(Restore));
+        assert_eq!(p.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn click_while_waiting_hides_and_makes_the_timer_stale() {
+        let (mut p, seq) = waiting();
+        assert_eq!(p.click(), Some(Hide));
+        assert_eq!(p.timer(seq), None);
         assert_eq!(p.phase, Phase::Pinned);
     }
 
     #[test]
-    fn click_while_waiting_hides_and_cancels_timer() {
-        let mut p = Peek::default();
-        let seq = p.enter().unwrap();
-        assert_eq!(p.click(), Action::Hide);
-        assert_eq!(p.timer(seq), Action::None);
-        assert_eq!(p.phase, Phase::Pinned);
+    fn a_stale_timer_after_a_pinned_click_and_restore_does_nothing() {
+        let (mut p, seq) = waiting();
+        p.click();
+        p.click();
+        assert_eq!(p.phase, Phase::Idle);
+        assert_eq!(p.timer(seq), None, "the wait before the click is long gone");
     }
-}
 
-struct State {
-    registry_state: RegistryState,
-    info: ToplevelInfoState,
-    manager: ToplevelManagerState,
-    /// What a click minimized, to bring back; the one in front last.
-    hidden: Vec<ExtForeignToplevelHandleV1>,
-}
+    #[test]
+    fn the_command_names_the_buttons_own_output() {
+        assert_eq!(
+            command(Unpeek, "DP-3"),
+            Some(AppletCmd::ShowDesktopOn { action: Unpeek, output: "DP-3".to_owned() })
+        );
+    }
 
-impl State {
-    fn hide(&mut self) {
-        use zcosmic_toplevel_handle_v1::State as S;
-        let shown: Vec<_> = self
-            .info
-            .toplevels()
-            .filter(|t| !t.state.contains(&S::Minimized))
-            .filter_map(|t| Some((t.foreign_toplevel.clone(), t.cosmic_toplevel.clone()?, t.state.contains(&S::Activated))))
-            .collect();
-        if shown.is_empty() {
-            return;
-        }
-        let mut order: Vec<_> = shown.iter().filter(|(_, _, active)| !active).cloned().collect();
-        order.extend(shown.iter().filter(|(_, _, active)| *active).cloned());
-        self.hidden = order.iter().map(|(handle, ..)| handle.clone()).collect();
-        for (_, cosmic, _) in &order {
-            self.manager.manager.set_minimized(cosmic);
+    #[test]
+    fn with_no_output_known_nothing_is_sent() {
+        for action in [PeekIt, Unpeek, Hide, Restore] {
+            assert_eq!(command(action, ""), None);
         }
     }
 
-    /// Back what we hid, the active one last, on top.
-    fn restore(&mut self) {
-        for handle in std::mem::take(&mut self.hidden) {
-            if let Some(cosmic) = self.info.info(&handle).and_then(|t| t.cosmic_toplevel.clone()) {
-                self.manager.manager.unset_minimized(&cosmic);
-            }
-        }
+    #[test]
+    fn the_rest_before_a_peek_is_700_ms() {
+        assert_eq!(PEEK_DELAY, std::time::Duration::from_millis(700));
     }
 }
-
-fn run(rx: calloop::channel::Channel<Action>) -> Result<(), Box<dyn std::error::Error>> {
-    // The real compositor, which knows the windows, through the socket the
-    // panel gives applets that ask for it.
-    // Shared with the rest of the process (see `privileged`).
-    let conn = crate::central::privileged::connection()?;
-    let (globals, event_queue) = registry_queue_init(&conn)?;
-    let qh = event_queue.handle();
-    let registry_state = RegistryState::new(&globals);
-    let info = ToplevelInfoState::try_new(&registry_state, &qh).ok_or("no toplevel info")?;
-    let manager = ToplevelManagerState::try_new(&registry_state, &qh).ok_or("no toplevel manager")?;
-    let mut state = State {
-        registry_state,
-        info,
-        manager,
-        hidden: Vec::new(),
-    };
-    let mut event_loop = calloop::EventLoop::<State>::try_new()?;
-    WaylandSource::new(conn, event_queue)
-        .insert(event_loop.handle())
-        .map_err(|err| err.error)?;
-    event_loop
-        .handle()
-        .insert_source(rx, |event, (), state| {
-            if let calloop::channel::Event::Msg(action) = event {
-                match action {
-                    Action::Hide => state.hide(),
-                    Action::Restore => state.restore(),
-                    Action::None => {}
-                }
-            }
-        })
-        .map_err(|err| err.error)?;
-    loop {
-        event_loop.dispatch(None, &mut state)?;
-    }
-}
-
-impl ProvidesRegistryState for State {
-    fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry_state
-    }
-    sctk::registry_handlers!();
-}
-
-impl ToplevelInfoHandler for State {
-    fn toplevel_info_state(&mut self) -> &mut ToplevelInfoState {
-        &mut self.info
-    }
-    fn new_toplevel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &ExtForeignToplevelHandleV1) {}
-    fn update_toplevel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &ExtForeignToplevelHandleV1) {}
-    fn toplevel_closed(&mut self, _: &Connection, _: &QueueHandle<Self>, toplevel: &ExtForeignToplevelHandleV1) {
-        self.hidden.retain(|h| h != toplevel);
-    }
-}
-
-impl ToplevelManagerHandler for State {
-    fn toplevel_manager_state(&mut self) -> &mut ToplevelManagerState {
-        &mut self.manager
-    }
-    fn capabilities(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: Vec<WEnum<cctk::cosmic_protocols::toplevel_management::v1::client::zcosmic_toplevel_manager_v1::ZcosmicToplelevelManagementCapabilitiesV1>>,
-    ) {
-    }
-}
-
-cctk::delegate_toplevel_info!(State);
-cctk::delegate_toplevel_manager!(State);
-sctk::delegate_registry!(State);

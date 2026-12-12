@@ -1,0 +1,10 @@
+[Unit]
+Description=cosmic-taskbar: fatia do shell, à frente de builds e agentes
+
+# No hyphen in the name on purpose: `cosmic-taskbar.slice` would nest inside `cosmic.slice`,
+# `taskbarshell.slice` is a child of the user manager's root.
+[Slice]
+CPUWeight=1000
+IOWeight=5000
+MemoryMin=96M
+MemoryLow=256M

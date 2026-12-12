@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::design::tokens as tok;
 
 /// Arms a drag on press, and launches on click; while a drag is active a
 /// release over the source must not launch, so `on_press` is dropped then.
@@ -12,7 +13,7 @@ pub(super) fn draggable<'a>(
         return b.on_press(launch);
     };
     b.on_press_maybe((!active).then_some(launch))
-        .on_press_down_with_rectange(move |_, r| Message::DragArm(source.clone(), r.center()))
+        .on_press_down_with_rectangle(move |_, r| Message::DragArm(source.clone(), r.center()))
 }
 
 /// Over a tile: dimmed if it is what is dragged, with an accent bar at its
@@ -30,7 +31,7 @@ pub(super) fn tile_overlay<'a>(dim: bool, bar: bool, p: Palette) -> Element<'a, 
         .height(Length::Fill)
         .class(theme::Container::custom(move |_| widget::container::Style {
             background: dim.then(|| Background::Color(Color { a: 0.6, ..p.bg })),
-            border: iced::Border { radius: 4.0.into(), ..Default::default() },
+            border: iced::Border { radius: tok::RADIUS_ROW.into(), ..Default::default() },
             ..Default::default()
         }))
         .into()
@@ -266,11 +267,11 @@ impl StartMenu {
         };
         if dropped.pinned != self.pinned {
             self.pinned = dropped.pinned;
-            save_pinned(&self.pinned);
+            self.save_pinned();
         }
         if dropped.groups != self.groups {
             self.groups = dropped.groups;
-            save_groups(&self.groups);
+            self.prefs.groups(&self.groups);
         }
         match dropped.open {
             Some(groups::GroupRef::User(id)) => self.edit_name(id),
@@ -291,7 +292,7 @@ impl StartMenu {
         let end = matches!(&self.drag, drag::Drag::Dragging { over: Some(drag::Slot::End), .. });
         theme::Container::custom(move |_| widget::container::Style {
             background: end.then(|| Background::Color(Color { a: 0.12, ..p.accent })),
-            border: iced::Border { radius: 8.0.into(), ..Default::default() },
+            border: iced::Border { radius: tok::RADIUS_ITEM.into(), ..Default::default() },
             ..Default::default()
         })
     }

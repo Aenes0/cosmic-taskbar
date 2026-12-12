@@ -753,16 +753,14 @@ async fn probe_optional(mac_rotativo_active: bool, switcher_active: bool) -> Opt
         || Path::new("/opt/brave-bin/brave").exists();
     let mac_rotativo_installed = Path::new("/etc/systemd/system/mac-rotativo.timer").exists()
         || Path::new("/usr/local/bin/mac-rotativo").exists();
+    // "Instalado" = a unidade do shell único existe em algum dos diretórios de unidades de usuário.
     let switcher_installed = home
-        .join(".config/systemd/user/cosmic-switcher.service")
+        .join(".config/systemd/user/cosmic-taskbar-shell.service")
         .exists()
         || home
-            .join(".local/share/systemd/user/cosmic-switcher.service")
+            .join(".local/share/systemd/user/cosmic-taskbar-shell.service")
             .exists()
-        || home
-            .join(".local/share/dbus-1/services/io.github.Aenes0.CosmicSwitcher.service")
-            .exists()
-        || Path::new("/usr/share/systemd/user/cosmic-switcher.service").exists();
+        || Path::new("/usr/share/systemd/user/cosmic-taskbar-shell.service").exists();
     let greeter_isolated_installed = Path::new("/usr/local/bin/aenes-greeter").exists()
         || Path::new("/etc/systemd/system/aenes-greeter.service").exists();
     let greeter_service_enabled = Command::new("systemctl")
@@ -1020,11 +1018,11 @@ pub async fn load_snapshot() -> SystemSnapshot {
     let repo = read_repo_status().await;
 
     let tracked: &[(&'static str, &'static str, bool)] = &[
-        ("central-panels.service", "Host de painéis Vulkan (Central / Monitor)", false),
-        ("central-clipboard.service", "Histórico da área de transferência", false),
-        ("central-notifications.service", "Histórico de notificações", false),
-        ("cosmic-switcher.service", "Alternador Alt+Tab / Win+Tab isolado", false),
-        ("logi-osd.service", "OSD de Dispositivos (entrada/saída e periféricos)", false),
+        (
+            "cosmic-taskbar-shell.service",
+            "Shell da barra (prévia, menus, Central, Alt+Tab, avisos)",
+            false,
+        ),
         ("cosmic-taskbar-update.timer", "Atualizador automático por boot", false),
         ("economia-energia.service", "Daemon de economia de energia", true),
         ("power-profiles-daemon.service", "Power Profiles Daemon", true),
@@ -1044,7 +1042,7 @@ pub async fn load_snapshot() -> SystemSnapshot {
     let mac_rotativo_active = is_unit_active("mac-rotativo.timer", true).await;
     let switcher_active = units
         .iter()
-        .find(|u| u.unit == "cosmic-switcher.service")
+        .find(|u| u.unit == "cosmic-taskbar-shell.service")
         .is_some_and(|u| u.active);
     let economia_energia_active = units
         .iter()

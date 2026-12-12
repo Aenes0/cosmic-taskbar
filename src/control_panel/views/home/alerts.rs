@@ -225,15 +225,15 @@ mod tests {
 
     #[test]
     fn unidade_de_usuario_parada_oferece_reiniciar_e_ausente_nao_alerta() {
-        let units = [unit("logi-osd.service", "OSD", false), unit("x.service", "X", false)];
+        let units = [unit("cosmic-taskbar-shell.service", "OSD", false), unit("x.service", "X", false)];
         let health = [
-            ("logi-osd.service", stopped()),
+            ("cosmic-taskbar-shell.service", stopped()),
             ("x.service", UnitHealth { loaded: false, active: false }),
         ];
         let times = TimerTimes::default();
         let list = alerts(&calm(&units, &health, &times));
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].action, AlertAction::RestartUnit("logi-osd.service"));
+        assert_eq!(list[0].action, AlertAction::RestartUnit("cosmic-taskbar-shell.service"));
     }
 
     #[test]
