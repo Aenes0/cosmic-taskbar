@@ -34,18 +34,18 @@ fn service_group(app: &ControlPanel) -> Element<'_, Message> {
         .snapshot
         .units
         .iter()
-        .find(|u| u.unit == "logi-osd.service")
+        .find(|u| u.unit == "cosmic-taskbar-shell.service")
         .is_some_and(|u| u.active);
     let rows: Vec<Element<'_, Message>> = vec![
         row::status(
-            "logi-osd",
+            "Shell da barra",
             Some("Avisos de Caps/Num/Scroll Lock, troca de host/DPI, bateria de periféricos e atalhos. Posição e estilo vêm de Notificações."),
             if active { "Ativo" } else { "Inativo" },
             if active { Tone::Ok } else { Tone::Warn },
             vec![
                 action_button(
                     "Reiniciar",
-                    Message::RestartUserUnit("logi-osd.service"),
+                    Message::RestartUserUnit("cosmic-taskbar-shell.service"),
                     BtnStyle::Normal,
                     !app.busy,
                 ),

@@ -7,8 +7,12 @@ description = "The COSMIC panel as on Windows 11 and macOS: taskbar, Start menu,
 
 [dependencies]
 calloop = "0.14"
-cosmic-settings-a11y-manager-subscription = { git = "https://github.com/pop-os/cosmic-settings", rev = "ae5c750" }
-cosmic-settings-accessibility-subscription = { git = "https://github.com/pop-os/cosmic-settings", rev = "ae5c750" }
+# The pins' own crates: `process::spawn` (double fork) and the terminal shortcut that libcosmic's
+# `desktop::spawn_desktop_exec` used before libcosmic be7937d moved them out; same sources, no new copy.
+cosmic-launch = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = ["tokio"] }
+cosmic-settings-config = { git = "https://github.com/pop-os/cosmic-settings-daemon" }
+cosmic-settings-a11y-manager-subscription = { git = "https://github.com/pop-os/cosmic-settings", rev = "ee6ea8a" }
+cosmic-settings-accessibility-subscription = { git = "https://github.com/pop-os/cosmic-settings", rev = "ee6ea8a" }
 serde_json = "1"
 udev = "0.9.3"
 anyhow = "1.0.102"
@@ -39,7 +43,6 @@ rustc-hash = "2.1"
 rustix = { version = "1.1", features = ["event", "fs", "process"] }
 serde = { version = "1.0.228", features = ["derive"] }
 shlex = "1.3"
-switcheroo-control = { git = "https://github.com/pop-os/dbus-settings-bindings" }
 tokio = { version = "1.49.0", features = ["full"] }
 tracing = "0.1"
 tracing-log = "0.2.0"
@@ -50,13 +53,24 @@ zbus = { version = "5.14.0", default-features = false, features = ["tokio", "p2p
 [dev-dependencies]
 iced_tiny_skia = { git = "https://github.com/pop-os/libcosmic" }
 
+[package.metadata.pins]
+# What the installed COSMIC session was built from (cosmic-applets epoch-1.12.0, c0fca14). Not read by
+# cargo: `shared::pins` checks every entry against Cargo.lock, so a stray `cargo update` fails the suite.
+# libcosmic itself cannot carry a `rev` in [dependencies] (two sources become two copies; see gaps.md).
+"https://github.com/pop-os/libcosmic" = "be7937d5c2495d002311709d0e68c3f8f845265a"
+"https://github.com/pop-os/cosmic-panel" = "45340f50c8d59135646340f77566390832e8197e"
+"https://github.com/pop-os/cosmic-settings" = "ee6ea8a325dc9fdd0df7e7e0a4313e270d82bd1c"
+"https://github.com/pop-os/cosmic-settings-daemon" = "212f39a25fde26b53edde98446ec8de5e52c8e31"
+"https://github.com/pop-os/dbus-settings-bindings" = "6ccc9fbf034220f0142bc907a7d7513b49aba0e1"
+"https://github.com/pop-os/cosmic-protocols" = "c0cff4db14c37ed954983158e4055aa94c7741d9"
+
 [profile.release]
 opt-level = 3
-panic = "abort"
+panic = "unwind"
 lto = "thin"
 strip = "debuginfo"
 
-# Same pins as cosmic-applets epoch-1.10.0, to match the installed panel.
+# Same pins as cosmic-applets epoch-1.12.0, to match the installed panel.
 [patch."https://github.com/smithay/client-toolkit.git"]
 sctk = { package = "smithay-client-toolkit", version = "0.20.0" }
 

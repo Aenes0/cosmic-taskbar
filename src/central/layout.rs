@@ -175,6 +175,16 @@ impl PanelIcons {
         }
     }
 
+    /// From what another process resolved (the shell's feed): every item's choice and the order,
+    /// with nothing read or written.
+    pub(crate) fn from_resolved(shows: Vec<(BarItem, Show)>, order: Vec<String>) -> PanelIcons {
+        PanelIcons {
+            picked: shows.into_iter().map(|(item, show)| (item.id(), show)).collect(),
+            order,
+            tiles_hidden: false,
+        }
+    }
+
     pub fn get(&self, item: BarItem) -> Show {
         if let Some(show) = self.picked.get(&item.id()) {
             return *show;
@@ -388,6 +398,22 @@ pub fn set_primary_display(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_built_from_what_was_resolved_answer_the_same() {
+        let shows = vec![
+            (BarItem::Network, Show::Never),
+            (BarItem::Clock, Show::Always),
+            (BarItem::Notifications, Show::Active),
+        ];
+        let order = vec!["clock".to_owned(), "network".to_owned()];
+        let icons = PanelIcons::from_resolved(shows, order);
+        assert_eq!(icons.get(BarItem::Network), Show::Never);
+        assert_eq!(icons.get(BarItem::Notifications), Show::Active);
+        assert_eq!(icons.get(BarItem::Clock), Show::Always);
+        let items = [BarItem::Network, BarItem::Volume, BarItem::Clock];
+        assert_eq!(icons.ordered(&items), vec![BarItem::Clock, BarItem::Network, BarItem::Volume]);
+    }
 
     #[test]
     fn show_folds_or_opens_for_now_whatever_the_section_starts_as() {

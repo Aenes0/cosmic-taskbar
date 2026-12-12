@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use crate::central::monitor::gpu_share;
-use crate::central::monitor::sample::{self, Chip, Depth, Gpu, GpuSource, Reading};
+use crate::central::monitor::sample::{self, Chip, Depth, Gpu, Reading};
 use crate::shared::rates;
 
 /// How often to read while the overview is open and the window has focus.
@@ -105,7 +105,6 @@ fn read_without_gpu() -> Reading {
         net: false,
         procs: false,
         gpu_energy: false,
-        gpu: GpuSource::Shared,
     })
 }
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=Rede de seguranca: sincroniza as contas do Claude Desktop a cada 5 min
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Unit=claude-sync-contas.service
+
+[Install]
+WantedBy=timers.target

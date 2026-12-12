@@ -1,0 +1,13 @@
+(
+    timeout_secs: 3,
+    format: Full,
+    position: BottomRight,
+    opacity: 0.7,
+    corner_radius: 11.0,
+    max_body_lines: 2,
+    show_body: true,
+    show_actions: true,
+    group_by_app: true,
+    accent_hex: "#3584E4",
+    bg_hex: "#111318",
+)

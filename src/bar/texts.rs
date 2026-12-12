@@ -7,31 +7,35 @@ pub struct Texts {
     pub unpin: &'static str,
     pub close_window: &'static str,
     pub close_all: &'static str,
-    pub run_on: &'static str,
-    pub default_gpu: &'static str,
-    pub untitled: &'static str,
 }
 
 const PT: Texts = Texts {
     pin: "Fixar na barra de tarefas",
     unpin: "Desafixar da barra de tarefas",
-    close_window: "Fechar janela",
-    close_all: "Fechar todas as janelas",
-    run_on: "Abrir na {}",
-    default_gpu: "(padrão)",
-    untitled: "Sem título",
+    close_window: crate::shared::texts::PT.close_window,
+    close_all: crate::shared::texts::PT.close_all_windows,
 };
 
 const EN: Texts = Texts {
     pin: "Pin to taskbar",
     unpin: "Unpin from taskbar",
-    close_window: "Close window",
-    close_all: "Close all windows",
-    run_on: "Run on {}",
-    default_gpu: "(default)",
-    untitled: "Untitled",
+    close_window: crate::shared::texts::EN.close_window,
+    close_all: crate::shared::texts::EN.close_all_windows,
 };
 
 pub fn texts() -> &'static Texts {
     if crate::shared::locale::portuguese() { &PT } else { &EN }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_says_the_common_words() {
+        assert_eq!(PT.close_window, crate::shared::texts::PT.close_window);
+        assert_eq!(PT.close_all, crate::shared::texts::PT.close_all_windows);
+        assert_eq!(EN.close_window, crate::shared::texts::EN.close_window);
+        assert_eq!(EN.close_all, crate::shared::texts::EN.close_all_windows);
+    }
 }

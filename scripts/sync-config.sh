@@ -9,8 +9,18 @@ cd "$(dirname "$0")/.."
 MODE="${1:-}"
 COSMIC_SRC="${XDG_CONFIG_HOME:-$HOME/.config}/cosmic"
 FISH_SRC="${XDG_CONFIG_HOME:-$HOME/.config}/fish"
+CFG_SRC="${XDG_CONFIG_HOME:-$HOME/.config}"
 COSMIC_REPO="$PWD/config/cosmic"
 FISH_REPO="$PWD/config/fish"
+EXTRA_REPO="$PWD/config/apps"
+
+EXTRA_CFG_FILES="
+fcitx5/config
+fcitx5/profile
+fcitx5/conf/notifications.conf
+solaar/config.yaml
+git/ignore
+"
 
 # Somente pastas de aparência, painel, atalhos e applets (sem caches nem segredos).
 COSMIC_DIRS="
@@ -70,7 +80,13 @@ case "$MODE" in
                 normalize_to_repo "$f" "$FISH_REPO/conf.d/$(basename "$f")"
             done
         fi
-        echo "Exportado para config/cosmic e config/fish."
+        rm -rf "$EXTRA_REPO"
+        for rel in $EXTRA_CFG_FILES; do
+            [ -f "$CFG_SRC/$rel" ] || continue
+            mkdir -p "$EXTRA_REPO/$(dirname "$rel")"
+            normalize_to_repo "$CFG_SRC/$rel" "$EXTRA_REPO/$rel"
+        done
+        echo "Exportado para config/cosmic, config/fish e config/apps."
         ;;
     apply)
         stamp="$(date +%Y%m%d-%H%M%S)"
@@ -95,7 +111,14 @@ case "$MODE" in
                 expand_from_repo "$f" "$FISH_SRC/conf.d/$(basename "$f")"
             done
         fi
-        echo "Perfil aplicado em ~/.config/cosmic e ~/.config/fish."
+        if [ -d "$EXTRA_REPO" ]; then
+            for rel in $EXTRA_CFG_FILES; do
+                [ -f "$EXTRA_REPO/$rel" ] || continue
+                mkdir -p "$CFG_SRC/$(dirname "$rel")"
+                expand_from_repo "$EXTRA_REPO/$rel" "$CFG_SRC/$rel"
+            done
+        fi
+        echo "Perfil aplicado em ~/.config/cosmic, ~/.config/fish e ~/.config/{fcitx5,solaar,git}."
         ;;
     *)
         echo "Uso: $0 {export|apply}" >&2

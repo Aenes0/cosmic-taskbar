@@ -105,14 +105,44 @@ fn square_cover(image: &image::DynamicImage) -> image::DynamicImage {
     if side > COVER_SIDE { square.thumbnail(COVER_SIDE, COVER_SIDE) } else { square }
 }
 
+/// The folder of the covers under the cache folder `cache`: the one the janitor sweeps.
+fn covers_dir(cache: PathBuf) -> PathBuf {
+    cache
+        .join(crate::central::APP_ID)
+        .join(crate::shell::janitor::COVERS_DIR)
+}
+
+/// Marks a reused cover as new: the janitor discards by the oldest date, and a cover in use must
+/// not be the first to go. A failure is only logged; the cover is reused all the same.
+fn renew(cover: &std::path::Path) {
+    let renewed = std::fs::File::options()
+        .write(true)
+        .open(cover)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+    if let Err(err) = renewed {
+        tracing::debug!("cannot renew the cover {}: {err}", cover.display());
+    }
+}
+
+/// Whether the cover is already made, in which case it is reused and its date renewed (off the
+/// async thread: it is file I/O).
+async fn reuse(cover: &std::path::Path) -> bool {
+    if !cover.exists() {
+        return false;
+    }
+    let path = cover.to_owned();
+    _ = tokio::task::spawn_blocking(move || renew(&path)).await;
+    true
+}
+
 /// A square local copy of the cover: players give a `file://` path or a web
 /// address, and browsers a video's wide thumbnail, the art in its middle.
 async fn cover(url: &str) -> Option<PathBuf> {
-    let dir = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?
-        .join(crate::central::APP_ID)
-        .join("covers");
+    let dir = covers_dir(
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?,
+    );
     let local = url.strip_prefix("file://").map(PathBuf::from);
     if local.is_none() && !url.starts_with("http") {
         return None;
@@ -126,7 +156,7 @@ async fn cover(url: &str) -> Option<PathBuf> {
     let name = format!("{:016x}", hasher.finish());
     // The side in the name: those kept at full size, before, are made again.
     let square = dir.join(format!("{name}-{COVER_SIDE}.png"));
-    if square.exists() {
+    if reuse(&square).await {
         return Some(square);
     }
     tokio::fs::create_dir_all(&dir).await.ok()?;
@@ -264,7 +294,7 @@ async fn players(conn: &zbus::Connection) -> Vec<Media> {
 pub fn subscription() -> Subscription<Vec<Media>> {
     Subscription::run_with("media", |_| {
         stream::channel(4, |mut output: mpsc::Sender<Vec<Media>>| async move {
-            let Ok(conn) = zbus::Connection::session().await else {
+            let Ok(conn) = crate::shell::dbus::session().await else {
                 return futures::future::pending().await;
             };
             let rules = [
@@ -329,7 +359,7 @@ pub enum Control {
 }
 
 pub async fn control(service: String, control: Control) -> zbus::Result<()> {
-    let conn = zbus::Connection::session().await?;
+    let conn = crate::shell::dbus::session().await?;
     let proxy = player(&conn, &service).await?;
     match control {
         Control::PlayPause => proxy.play_pause().await,
@@ -339,7 +369,7 @@ pub async fn control(service: String, control: Control) -> zbus::Result<()> {
 }
 
 pub async fn seek(service: String, track: OwnedObjectPath, position: i64) -> zbus::Result<()> {
-    let conn = zbus::Connection::session().await?;
+    let conn = crate::shell::dbus::session().await?;
     player(&conn, &service)
         .await?
         .set_position(&track, position)
@@ -362,5 +392,74 @@ mod tests {
         let small = image::DynamicImage::new_rgb8(84, 100);
         let cover = square_cover(&small);
         assert_eq!((cover.width(), cover.height()), (84, 84));
+    }
+
+    /// A unique, empty directory under the system temp dir, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("central_media_{}_{name}", std::process::id()));
+            _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn age(path: &std::path::Path, to: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(to))
+            .expect("age the file");
+    }
+
+    #[test]
+    fn the_covers_live_in_the_folder_the_janitor_sweeps() {
+        let dir = covers_dir(PathBuf::from("/some/cache"));
+        assert_eq!(
+            dir,
+            PathBuf::from("/some/cache")
+                .join(crate::central::APP_ID)
+                .join(crate::shell::janitor::COVERS_DIR)
+        );
+    }
+
+    #[tokio::test]
+    async fn reusing_a_cover_renews_its_date_and_leaves_it_as_it_is() {
+        let temp = TempDir::new("reuse");
+        let cover = temp.0.join("0123456789abcdef-112.png");
+        std::fs::write(&cover, b"the pixels").expect("write the cover");
+        let aged = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        age(&cover, aged);
+
+        assert!(reuse(&cover).await, "a cover that is there is reused");
+        let modified = std::fs::metadata(&cover).and_then(|m| m.modified()).expect("mtime");
+        assert!(
+            modified > aged + Duration::from_secs(3600),
+            "reusing the cover did not renew its date"
+        );
+        assert_eq!(std::fs::read(&cover).expect("the cover"), b"the pixels");
+    }
+
+    #[tokio::test]
+    async fn a_cover_that_is_not_there_is_not_reused() {
+        let temp = TempDir::new("missing");
+        let cover = temp.0.join("nothing-112.png");
+        assert!(!reuse(&cover).await);
+        assert!(!cover.exists(), "asking must not make the file");
+    }
+
+    #[test]
+    fn a_date_that_cannot_be_renewed_does_not_stop_the_reuse() {
+        // No file: the renewal fails (and is only logged), it neither panics nor reports.
+        let temp = TempDir::new("norenew");
+        renew(&temp.0.join("gone.png"));
     }
 }

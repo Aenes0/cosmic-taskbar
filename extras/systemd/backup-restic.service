@@ -1,0 +1,10 @@
+[Unit]
+Description=Backup diário com restic para /mnt/devdrive
+ConditionPathIsMountPoint=/mnt/devdrive
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/backup-restic
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=6h

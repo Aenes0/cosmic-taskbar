@@ -49,7 +49,7 @@ if [ "$undo_mode" -eq 1 ]; then
     if [ -f "$center" ]; then
         sed -i "s|\"$start\",|\"com.system76.CosmicPanelAppButton\",\n    \"com.system76.CosmicPanelLauncherButton\",|" "$center"
     fi
-    [ -f "$custom" ] && sed -i "/cosmic-taskbar --tools/d; /cosmic-ext-applet-start --tools/d; /io\.github\.Aenes0\.CosmicSwitcher/d" "$custom"
+    [ -f "$custom" ] && sed -i "/cosmic-taskbar --tools/d; /cosmic-ext-applet-start --tools/d; /ctl switcher /d; /io\.github\.Aenes0\.CosmicSwitcher/d" "$custom"
     for f in "$panel/plugins_center" "$panel/plugins_wings"; do
         [ -f "$f" ] && sed -i -e "s|\"$ours\"|\"$theirs\"|" -e "s|\"$workspaces\"|\"$their_workspaces\"|" "$f"
     done
@@ -103,20 +103,27 @@ if ! grep -q "recuperar-monitores" "$custom" 2>/dev/null; then
     fi
 fi
 
-# Alt+Tab / Super+Tab: migrate legacy CosmicWorkspaces ShowSwitcherOn bindings
-# to our isolated `io.github.Aenes0.CosmicSwitcher` D-Bus service.
+# Alt+Tab / Super+Tab: the shell's own verbs (`cosmic-taskbar ctl switcher mostrar|voltar <saída>`).
+# The bindings that were `busctl ... ShowSwitcherOn bs false|true` (to the old
+# CosmicWorkspaces service first, to our isolated switcher service after) are
+# migrated in place, keeping the rest of each line; $COSMIC_ACTIVE_OUTPUT stays
+# literal, the compositor's shell expands it.
 if [ -f "$custom" ]; then
     sed -i 's|com\.system76\.CosmicWorkspaces /com/system76/CosmicWorkspaces com\.system76\.CosmicWorkspaces ShowSwitcherOn|io.github.Aenes0.CosmicSwitcher /io/github/Aenes0/CosmicSwitcher io.github.Aenes0.CosmicSwitcher ShowSwitcherOn|g' "$custom"
+    sed -i -e "s|busctl --user call io\.github\.Aenes0\.CosmicSwitcher /io/github/Aenes0/CosmicSwitcher io\.github\.Aenes0\.CosmicSwitcher ShowSwitcherOn bs false|$bin ctl switcher mostrar|g" \
+        -e "s|busctl --user call io\.github\.Aenes0\.CosmicSwitcher /io/github/Aenes0/CosmicSwitcher io\.github\.Aenes0\.CosmicSwitcher ShowSwitcherOn bs true|$bin ctl switcher voltar|g" "$custom"
 fi
-if ! grep -q "io.github.Aenes0.CosmicSwitcher" "$custom" 2>/dev/null; then
+if ! grep -q "ctl switcher" "$custom" 2>/dev/null; then
     for entry in \
-        '    (modifiers: [Alt], key: "Tab", description: Some("aenes-switcher")): Spawn("busctl --user call io.github.Aenes0.CosmicSwitcher /io/github/Aenes0/CosmicSwitcher io.github.Aenes0.CosmicSwitcher ShowSwitcherOn bs false \"$COSMIC_ACTIVE_OUTPUT\""),' \
-        '    (modifiers: [Alt, Shift], key: "Tab", description: Some("aenes-switcher")): Spawn("busctl --user call io.github.Aenes0.CosmicSwitcher /io/github/Aenes0/CosmicSwitcher io.github.Aenes0.CosmicSwitcher ShowSwitcherOn bs true \"$COSMIC_ACTIVE_OUTPUT\""),' \
-        '    (modifiers: [Super], key: "Tab", description: Some("aenes-switcher")): Spawn("busctl --user call io.github.Aenes0.CosmicSwitcher /io/github/Aenes0/CosmicSwitcher io.github.Aenes0.CosmicSwitcher ShowSwitcherOn bs false \"$COSMIC_ACTIVE_OUTPUT\""),' \
-        '    (modifiers: [Super, Shift], key: "Tab", description: Some("aenes-switcher")): Spawn("busctl --user call io.github.Aenes0.CosmicSwitcher /io/github/Aenes0/CosmicSwitcher io.github.Aenes0.CosmicSwitcher ShowSwitcherOn bs true \"$COSMIC_ACTIVE_OUTPUT\""),'; do
+        "    (modifiers: [Alt], key: \"Tab\", description: Some(\"aenes-switcher\")): Spawn(\"$bin ctl switcher mostrar \\\"\$COSMIC_ACTIVE_OUTPUT\\\"\")," \
+        "    (modifiers: [Alt, Shift], key: \"Tab\", description: Some(\"aenes-switcher\")): Spawn(\"$bin ctl switcher voltar \\\"\$COSMIC_ACTIVE_OUTPUT\\\"\")," \
+        "    (modifiers: [Super], key: \"Tab\", description: Some(\"aenes-switcher\")): Spawn(\"$bin ctl switcher mostrar \\\"\$COSMIC_ACTIVE_OUTPUT\\\"\")," \
+        "    (modifiers: [Super, Shift], key: \"Tab\", description: Some(\"aenes-switcher\")): Spawn(\"$bin ctl switcher voltar \\\"\$COSMIC_ACTIVE_OUTPUT\\\"\"),"; do
         if [ -s "$custom" ] && grep -q "}" "$custom"; then
             last=$(grep -n "}" "$custom" | tail -1 | cut -d: -f1)
-            sed -i "${last}i\\$entry" "$custom"
+            # sed's `i` text drops a backslash before a character: double them to keep \" as it is.
+            text=$(printf '%s' "$entry" | sed 's/\\/\\\\/g')
+            sed -i "${last}i\\$text" "$custom"
         else
             printf '{\n%s\n}\n' "$entry" > "$custom"
         fi

@@ -1,0 +1,10 @@
+[Unit]
+Description=Rede de seguranca: sincroniza sessoes do Antigravity a cada 5 min
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Unit=antigravity-sync-sessoes.service
+
+[Install]
+WantedBy=timers.target

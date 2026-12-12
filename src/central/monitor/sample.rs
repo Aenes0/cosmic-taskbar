@@ -15,13 +15,13 @@ use std::{
 };
 
 /// Busy and all time of a CPU, in ticks.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct CpuTimes {
     pub busy: u64,
     pub total: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Memory {
     pub total: u64,
     pub used: u64,
@@ -34,7 +34,7 @@ pub struct Memory {
 }
 
 /// A temperature, °C, with when it's too hot if the chip says.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Temp {
     pub label: String,
     pub celsius: f32,
@@ -42,7 +42,7 @@ pub struct Temp {
 }
 
 /// A chip's sensors: the CPU's, a drive's, the network card's…
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Chip {
     /// k10temp, nvme, amdgpu…
     pub kind: String,
@@ -73,7 +73,7 @@ pub struct Gpu {
     pub energy_mj: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Mount {
     pub path: String,
     pub device: String,
@@ -82,7 +82,7 @@ pub struct Mount {
 }
 
 /// A process, as /proc has it, enriched with optional per-PID GPU stats.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Proc {
     /// Its program, which its helpers share: a browser and its tabs.
     pub name: String,
@@ -97,7 +97,7 @@ pub struct Proc {
 }
 
 /// Which components were actually read in a [`Reading`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Sampled {
     pub cpu: bool,
     pub gpu: bool,
@@ -134,8 +134,10 @@ pub struct Info {
 }
 
 /// A reading of everything (or the subset due in this tick).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Reading {
+    /// When it was made; one that came over the shell's feed is stamped on arrival.
+    #[serde(skip, default = "Instant::now")]
     pub at: Instant,
     /// Which components were freshly sampled in this reading.
     pub sampled: Sampled,
@@ -234,47 +236,6 @@ pub struct Depth {
     pub procs: bool,
     /// The GPU's energy counter, ~10 ms to ask NVIDIA's driver.
     pub gpu_energy: bool,
-    /// Where the GPU's reading comes from.
-    pub gpu: GpuSource,
-}
-
-/// Who asks the GPU's driver (see `gpu_share`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GpuSource {
-    /// The panels' host: reads it and shares it.
-    Publish,
-    /// An applet on the bar: the host's reading, while there is a recent one.
-    Shared,
-}
-
-/// The GPU's reading: the host's shared one, for an applet and for what
-/// the bar shows, else its own (and shared, by the host).
-fn pick_gpu(
-    source: GpuSource,
-    full: bool,
-    shared: impl FnOnce() -> Option<Gpu>,
-    own: impl FnOnce() -> Option<Gpu>,
-    publish: impl FnOnce(&Gpu),
-) -> Option<Gpu> {
-    if source == GpuSource::Shared && !full {
-        if let Some(gpu) = shared() {
-            return Some(gpu);
-        }
-    }
-    let gpu = own();
-    if source == GpuSource::Publish {
-        if let Some(gpu) = &gpu {
-            publish(gpu);
-        }
-    }
-    gpu
-}
-
-/// The GPU alone, for the host to share between the panel's readings.
-pub fn share_gpu(energy: bool) {
-    if let Some(gpu) = nvidia(false, energy).or_else(amd_gpu) {
-        super::gpu_share::publish(&gpu);
-    }
 }
 
 /// Everything now, or less, by `depth`.
@@ -288,7 +249,6 @@ pub fn reading(depth: Depth) -> Reading {
         net: sample_net,
         procs: sample_procs,
         gpu_energy,
-        gpu: source,
     } = depth;
     let (load, tasks, uptime) = if sample_cpu {
         let loadavg = read("/proc/loadavg").unwrap_or_default();
@@ -337,17 +297,7 @@ pub fn reading(depth: Depth) -> Reading {
         frequency: (full && sample_cpu).then(frequency).flatten(),
         memory: if sample_ram { memory() } else { Memory::default() },
         chips,
-        gpu: if gpu_sample {
-            pick_gpu(
-                source,
-                full,
-                super::gpu_share::latest,
-                || nvidia(full, gpu_energy).or_else(amd_gpu),
-                super::gpu_share::publish,
-            )
-        } else {
-            None
-        },
+        gpu: if gpu_sample { nvidia(full, gpu_energy).or_else(amd_gpu) } else { None },
         disks: if sample_full_disk { disks() } else { Vec::new() },
         mounts: if sample_full_disk { mounts() } else { Vec::new() },
         net: if sample_net { net() } else { (0, 0) },
@@ -1035,41 +985,6 @@ fn amd_gpu() -> Option<Gpu> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
-
-    fn some_gpu(usage: f32) -> Option<Gpu> {
-        Some(Gpu { usage, ..Gpu::default() })
-    }
-
-    #[test]
-    fn an_applet_with_a_recent_shared_reading_never_asks_the_driver() {
-        let asked = Cell::new(false);
-        let gpu = pick_gpu(GpuSource::Shared, false, || some_gpu(10.0), || { asked.set(true); some_gpu(99.0) }, |_| panic!("an applet does not share"));
-        assert_eq!(gpu.unwrap().usage, 10.0);
-        assert!(!asked.get());
-    }
-
-    #[test]
-    fn an_applet_without_one_asks_the_driver_itself_and_shares_nothing() {
-        let gpu = pick_gpu(GpuSource::Shared, false, || None, || some_gpu(99.0), |_| panic!("an applet does not share"));
-        assert_eq!(gpu.unwrap().usage, 99.0);
-    }
-
-    #[test]
-    fn the_full_reading_is_always_its_own() {
-        let gpu = pick_gpu(GpuSource::Shared, true, || some_gpu(10.0), || some_gpu(99.0), |_| {});
-        assert_eq!(gpu.unwrap().usage, 99.0);
-    }
-
-    #[test]
-    fn the_host_reads_and_shares_without_looking_at_the_file() {
-        let shared = Cell::new(None);
-        let gpu = pick_gpu(GpuSource::Publish, true, || panic!("the host does not read the file"), || some_gpu(55.0), |g| shared.set(Some(g.usage)));
-        assert_eq!(gpu.unwrap().usage, 55.0);
-        assert_eq!(shared.get(), Some(55.0));
-        // No GPU: nothing to share.
-        assert!(pick_gpu(GpuSource::Publish, false, || None, || None, |_| panic!("nothing")).is_none());
-    }
 
     #[test]
     fn parse_nvidia_pmon_modern_and_legacy_formats() {

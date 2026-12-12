@@ -45,38 +45,15 @@ fn each_condition_alone_blocks() {
 }
 
 #[test]
-fn thumbs_skip_the_ones_in_flight() {
-    let got = thumbs_to_request(&ids(&["a", "b", "c"]), &set(&["b"]), &set(&[]));
-    assert_eq!(got, ids(&["a", "c"]));
-}
-
-#[test]
 fn thumbs_skip_minimized_windows_that_have_a_photo() {
-    let got = thumbs_to_request(&ids(&["a", "b"]), &set(&[]), &set(&["a"]));
+    let got = thumbs_to_request(&ids(&["a", "b"]), &set(&["a"]));
     assert_eq!(got, ids(&["b"]));
 }
 
 #[test]
 fn a_minimized_window_without_photo_is_asked() {
     // "a" is minimized but not in the with-photo set.
-    assert_eq!(thumbs_to_request(&ids(&["a"]), &set(&[]), &set(&[])), ids(&["a"]));
-}
-
-#[test]
-fn a_photo_of_the_shown_group_is_kept() {
-    assert!(should_keep(true, &ids(&["a", "b"]), "b"));
-}
-
-#[test]
-fn a_photo_of_a_window_of_another_group_is_dropped() {
-    assert!(!should_keep(true, &ids(&["a", "b"]), "z"));
-}
-
-#[test]
-fn a_photo_after_close_is_dropped() {
-    // After Close the shown ids are empty (nothing shows), whatever arrives.
-    assert!(!should_keep(false, &[], "a"));
-    assert!(!should_keep(false, &ids(&["a"]), "a"));
+    assert_eq!(thumbs_to_request(&ids(&["a"]), &set(&[])), ids(&["a"]));
 }
 
 fn open_ctx() -> preview::Ctx<impl Fn(&str) -> usize> {

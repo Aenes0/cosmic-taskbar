@@ -1,32 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Tiling of the active workspace on this panel's output, through COSMIC's
-//! workspace protocol, as the tiling applet does it.
+//! Tiling of the active workspace, as the shell's window worker has it: read from its snapshots
+//! and asked of it with `windows::Cmd::SetTiling`. No Wayland connection here.
 
-use cosmic::{
-    cctk::{
-        self,
-        cosmic_protocols::workspace::v2::client::zcosmic_workspace_handle_v2::TilingState,
-        sctk::{
-            self,
-            output::{OutputHandler, OutputState},
-            reexports::{
-                calloop, calloop_wayland_source::WaylandSource,
-                protocols::ext::workspace::v1::client::ext_workspace_handle_v1,
-            },
-            registry::{ProvidesRegistryState, RegistryState},
-        },
-        wayland_client::{
-            Connection, QueueHandle, WEnum, globals::registry_queue_init,
-            protocol::wl_output::WlOutput,
-        },
-        workspace::{Workspace, WorkspaceHandler, WorkspaceState},
-    },
-    iced::{
-        Subscription,
-        futures::{self, SinkExt, channel::mpsc},
-        stream,
-    },
+use cosmic::iced::{
+    Subscription,
+    futures::{self, SinkExt, channel::mpsc},
+    stream,
+};
+use cosmic::cctk::sctk::reexports::calloop;
+use tokio::sync::watch;
+
+use crate::shell::{
+    state,
+    windows::{Cmd, Snapshot},
 };
 
 #[derive(Clone, Debug)]
@@ -36,144 +23,44 @@ pub enum Event {
     Tiling(bool),
 }
 
+/// Outside the shell (`state::try_get` is `None`, as in the corner) it says nothing and never
+/// ends: a stream that ended would be started again, over and over.
 pub fn subscription() -> Subscription<Event> {
     Subscription::run_with(std::any::TypeId::of::<Event>(), |_| {
         stream::channel(4, |mut output: mpsc::Sender<Event>| async move {
-            let (tx, rx) = calloop::channel::channel();
-            _ = output.send(Event::Ready(tx)).await;
-            std::thread::spawn(move || {
-                if let Err(err) = run(output, rx) {
-                    tracing::warn!("workspace tracking stopped: {err}");
-                }
-            });
+            if let Some(shared) = state::try_get() {
+                let (tx, rx) = calloop::channel::channel::<bool>();
+                _ = output.send(Event::Ready(tx)).await;
+                // The sender is the calloop one the host asks for; the shell's commands go
+                // through a plain thread that waits on it.
+                let cmds = shared.win_cmds.clone();
+                std::thread::spawn(move || {
+                    while let Ok(tiling) = rx.recv() {
+                        if !cmds.send(Cmd::SetTiling(tiling)) {
+                            tracing::warn!("tiling: the window worker is between restarts");
+                        }
+                    }
+                });
+                follow(output, shared.windows.clone()).await;
+            }
             futures::future::pending::<()>().await;
         })
     })
 }
 
-struct State {
-    registry_state: RegistryState,
-    output_state: OutputState,
-    workspace_state: WorkspaceState,
-    /// The output this panel is on, by name, and once known.
-    output_name: String,
-    output: Option<WlOutput>,
-    tx: mpsc::Sender<Event>,
-    last: Option<bool>,
-}
-
-impl State {
-    fn active(&self) -> Option<&Workspace> {
-        self.workspace_state.workspace_groups().find_map(|group| {
-            if self.output.as_ref().is_some_and(|o| !group.outputs.contains(o)) {
-                return None;
-            }
-            group
-                .workspaces
-                .iter()
-                .filter_map(|handle| self.workspace_state.workspace_info(handle))
-                .find(|w| w.state.contains(ext_workspace_handle_v1::State::Active))
-        })
-    }
-
-    fn report(&mut self) {
-        let tiling = self.active().and_then(|w| w.tiling).map(|t| {
-            matches!(t, WEnum::Value(TilingState::TilingEnabled))
-        });
-        if let Some(tiling) = tiling.filter(|t| Some(*t) != self.last) {
-            self.last = Some(tiling);
-            _ = futures::executor::block_on(self.tx.send(Event::Tiling(tiling)));
-        }
-    }
-
-    fn set_tiling(&mut self, tiling: bool) {
-        let Some(handle) = self.active().and_then(|w| w.cosmic_handle.clone()) else {
-            return;
-        };
-        handle.set_tiling_state(if tiling {
-            TilingState::TilingEnabled
-        } else {
-            TilingState::FloatingOnly
-        });
-        if let Ok(manager) = self.workspace_state.workspace_manager().get() {
-            manager.commit();
-        }
-    }
-}
-
-fn run(
-    tx: mpsc::Sender<Event>,
-    rx: calloop::channel::Channel<bool>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // The real compositor, not the panel's, which applets live in.
-    // Shared with the rest of the process (see `privileged`).
-    let conn = crate::central::privileged::connection()?;
-    let (globals, event_queue) = registry_queue_init(&conn)?;
-    let qh = event_queue.handle();
-    let mut event_loop = calloop::EventLoop::<State>::try_new()?;
-    WaylandSource::new(conn, event_queue)
-        .insert(event_loop.handle())
-        .map_err(|err| err.error)?;
-    event_loop
-        .handle()
-        .insert_source(rx, |event, (), state| {
-            if let calloop::channel::Event::Msg(tiling) = event {
-                state.set_tiling(tiling);
-            }
-        })
-        .map_err(|err| err.error)?;
-
-    let registry_state = RegistryState::new(&globals);
-    let mut state = State {
-        output_state: OutputState::new(&globals, &qh),
-        workspace_state: WorkspaceState::new(&registry_state, &qh),
-        registry_state,
-        output_name: std::env::var("COSMIC_PANEL_OUTPUT").unwrap_or_default(),
-        output: None,
-        tx,
-        last: None,
-    };
+/// Tells each change of the active workspace's tiling, once; ends when the shell's feed does.
+async fn follow(mut output: mpsc::Sender<Event>, mut windows: watch::Receiver<std::sync::Arc<Snapshot>>) {
+    let mut last = None;
     loop {
-        event_loop.dispatch(None, &mut state)?;
-    }
-}
-
-impl WorkspaceHandler for State {
-    fn workspace_state(&mut self) -> &mut WorkspaceState {
-        &mut self.workspace_state
-    }
-
-    fn done(&mut self) {
-        self.report();
-    }
-}
-
-impl OutputHandler for State {
-    fn output_state(&mut self) -> &mut OutputState {
-        &mut self.output_state
-    }
-
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        let name = self.output_state.info(&output).and_then(|i| i.name);
-        if name.as_deref() == Some(self.output_name.as_str()) {
-            self.output = Some(output);
-            self.report();
+        let tiling = windows.borrow_and_update().tiling;
+        if let Some(tiling) = tiling.filter(|t| Some(*t) != last) {
+            last = Some(tiling);
+            if output.send(Event::Tiling(tiling)).await.is_err() {
+                return;
+            }
+        }
+        if windows.changed().await.is_err() {
+            return;
         }
     }
-
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
-
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
 }
-
-impl ProvidesRegistryState for State {
-    fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry_state
-    }
-
-    sctk::registry_handlers![OutputState];
-}
-
-sctk::delegate_output!(State);
-sctk::delegate_registry!(State);
-cctk::delegate_workspace!(State);

@@ -1,0 +1,15 @@
+[Unit]
+Description=Observa mudancas nas sessoes, projetos e troca de conta do agy CLI e Antigravity Desktop
+
+[Path]
+PathChanged=%h/.gemini/antigravity-cli/conversations
+PathChanged=%h/.gemini/antigravity-cli/annotations
+PathChanged=%h/.gemini/antigravity-cli/history.jsonl
+PathChanged=%h/.gemini/antigravity/conversations
+PathChanged=%h/.gemini/antigravity/annotations
+PathChanged=%h/.gemini/config/projects
+PathChanged=%h/.config/antigravity
+Unit=antigravity-sync-sessoes.service
+
+[Install]
+WantedBy=default.target

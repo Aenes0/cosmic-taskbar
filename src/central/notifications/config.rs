@@ -139,7 +139,7 @@ impl Default for NotifConfig {
             format: NotifFormat::Full,
             position: NotifPosition::TopRight,
             opacity: 0.95,
-            corner_radius: 16.0,
+            corner_radius: crate::shared::design::tokens::RADIUS_TILE,
             max_body_lines: 3,
             show_body: true,
             show_actions: true,

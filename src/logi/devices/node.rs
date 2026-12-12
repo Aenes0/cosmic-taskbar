@@ -136,6 +136,8 @@ pub fn spawn_node(
     let interval = cfg.legacy_battery_interval;
     let divert_emoji = cfg.emoji_command.is_some();
     std::thread::Builder::new().name(format!("hidraw-{node}")).stack_size(NODE_STACK).spawn(move || {
+        // Thread supervisionada: o pânico só derruba este nó (o gancho do shell não aborta o processo).
+        crate::shell::supervisor::mark_supervised();
         let _guard = GoneOnPanic { tx: tx.clone(), node };
         let mut io = FdIo::new(file);
         let mut worker = NodeWorker::new(node, kind, product, initial_enumeration, interval, divert_emoji);
@@ -144,7 +146,8 @@ pub fn spawn_node(
     Ok(())
 }
 
-/// Manda `NodeGone` se a thread do nó morrer em pânico (builds de debug; o release aborta).
+/// Manda `NodeGone` se a thread do nó morrer em pânico (`panic = "unwind"`; a thread é marcada como
+/// supervisionada, então o pânico só derruba este nó e o serviço segue).
 /// O fim normal já manda `NodeGone` pelo `run`.
 struct GoneOnPanic { tx: Sender<NodeEvent>, node: u32 }
 
@@ -351,7 +354,17 @@ mod tests {
         w.write_all(&[0x10, 0x01, 0x41, 0x10, 0x40, 0x69, 0xB3]).unwrap();
         assert_eq!(HidIo::read(&mut io, &mut buf, Duration::from_millis(5)).unwrap(), Some(7));
         drop(w);
-        let e = HidIo::read(&mut io, &mut buf, Duration::from_millis(5)).unwrap_err();
+        // Other tests spawn processes: between their fork and exec a child holds a copy of the
+        // write end for a moment, so the EOF can come after this 5 ms read. Wait for it, up to
+        // 2 s; the assertion on what comes is the same.
+        let until = Instant::now() + Duration::from_secs(2);
+        let e = loop {
+            match HidIo::read(&mut io, &mut buf, Duration::from_millis(5)) {
+                Err(e) => break e,
+                Ok(None) if Instant::now() < until => continue,
+                Ok(other) => panic!("a closed pipe must end in EOF, got {other:?}"),
+            }
+        };
         assert!(is_gone(&e), "EOF = nó sumiu: {e:?}");
     }
 

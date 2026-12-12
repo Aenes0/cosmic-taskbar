@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Cached `.desktop` icon lookup for open windows, kept out of `view()`.
+//! Cached icon lookup for open windows, kept out of `view()`. The apps come from the shell's
+//! index; this part scans no `.desktop` file of its own.
 
 use std::collections::HashMap;
 
@@ -9,18 +10,14 @@ use cosmic::{
     widget::icon,
 };
 
-struct DesktopMeta {
-    id_lower: String,
-    wm_class_lower: Option<String>,
-    icon_name: String,
-}
+use crate::shell::apps::AppIndex;
 
-/// Resolves Wayland `app_id`s to cached `icon::Handle`s via `.desktop` files.
+/// Resolves Wayland `app_id`s to cached `icon::Handle`s through the shell's app index.
 pub struct IconResolver {
-    entries: Vec<DesktopMeta>,
     cache: HashMap<String, icon::Handle>,
     fallback: icon::Handle,
-    loaded: bool,
+    /// The `rev` of the index the cache was made from; a new one empties the cache.
+    rev: Option<u64>,
 }
 
 impl Default for IconResolver {
@@ -32,42 +29,30 @@ impl Default for IconResolver {
 impl IconResolver {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
             cache: HashMap::new(),
             fallback: named_fallback(&["application-default", "application-x-executable"]),
-            loaded: false,
+            rev: None,
         }
     }
 
-    /// Loads `.desktop` metadata once (or refreshes when asked).
-    pub fn reload(&mut self) {
-        let mut entries = Vec::new();
-        for path in fde::Iter::new(fde::default_paths()) {
-            let Ok(de) = fde::DesktopEntry::from_path::<String>(path, None) else {
-                continue;
-            };
-            let icon_name = de.icon().unwrap_or(&de.appid).to_owned();
-            entries.push(DesktopMeta {
-                id_lower: de.appid.to_lowercase(),
-                wm_class_lower: de.startup_wm_class().map(str::to_lowercase),
-                icon_name,
-            });
-        }
-        self.entries = entries;
-        self.cache.clear();
-        self.loaded = true;
-    }
-
-    /// Ensures icons are cached for every `app_id` in `app_ids` (call in `update`).
+    /// Ensures icons are cached for every `app_id` in `app_ids`, from the shell's app index
+    /// (call in `update`, on a real event, never in `view`).
     pub fn ensure_all<'a>(&mut self, app_ids: impl IntoIterator<Item = &'a str>) {
-        if !self.loaded {
-            self.reload();
+        let index = crate::shell::state::get().apps.borrow();
+        self.ensure_all_in(&index, app_ids);
+    }
+
+    /// `ensure_all` against a given index.
+    fn ensure_all_in<'a>(&mut self, index: &AppIndex, app_ids: impl IntoIterator<Item = &'a str>) {
+        if self.rev != Some(index.rev) {
+            self.cache.clear();
+            self.rev = Some(index.rev);
         }
         for app_id in app_ids {
             if app_id.is_empty() || self.cache.contains_key(app_id) {
                 continue;
             }
-            let handle = self.resolve_uncached(app_id);
+            let handle = resolve_uncached(index, app_id);
             self.cache.insert(app_id.to_owned(), handle);
         }
     }
@@ -79,23 +64,12 @@ impl IconResolver {
             .cloned()
             .unwrap_or_else(|| self.fallback.clone())
     }
+}
 
-    fn resolve_uncached(&self, app_id: &str) -> icon::Handle {
-        let wanted = app_id.to_lowercase();
-        if let Some(entry) = self
-            .entries
-            .iter()
-            .find(|e| e.id_lower == wanted)
-            .or_else(|| {
-                self.entries.iter().find(|e| {
-                    e.wm_class_lower.as_deref() == Some(wanted.as_str())
-                        || dotted_suffix(&e.id_lower, &wanted)
-                })
-            })
-        {
-            return fde::IconSource::from_unknown(&entry.icon_name).as_cosmic_icon();
-        }
-        named_fallback(&[app_id, "application-default", "application-x-executable"])
+fn resolve_uncached(index: &AppIndex, app_id: &str) -> icon::Handle {
+    match index.for_window(app_id) {
+        Some(entry) => fde::IconSource::from_unknown(&entry.icon).as_cosmic_icon(),
+        None => named_fallback(&[app_id, "application-default", "application-x-executable"]),
     }
 }
 
@@ -108,24 +82,57 @@ fn named_fallback(names: &[&str]) -> icon::Handle {
         .handle()
 }
 
-/// Whether `hay` ends with `.<wanted>`.
-pub fn dotted_suffix(hay: &str, wanted: &str) -> bool {
-    !wanted.is_empty()
-        && hay.ends_with(wanted)
-        && hay.len() > wanted.len()
-        && hay.as_bytes().get(hay.len() - wanted.len() - 1) == Some(&b'.')
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use crate::shell::apps::AppEntry;
+
     use super::*;
 
+    fn index(rev: u64, ids: &[&str]) -> AppIndex {
+        let entries = ids
+            .iter()
+            .map(|id| AppEntry {
+                id: (*id).to_owned(),
+                name: (*id).to_owned(),
+                icon: (*id).to_owned(),
+                exec: None,
+                terminal: false,
+                actions: Vec::new(),
+                wm_class: None,
+                path: PathBuf::new(),
+                prefers_discrete_gpu: false,
+            })
+            .collect();
+        AppIndex {
+            rev,
+            entries: Arc::new(entries),
+        }
+    }
+
     #[test]
-    fn dotted_suffix_matches_reverse_dns_app_ids() {
-        assert!(dotted_suffix("org.mozilla.firefox", "firefox"));
-        assert!(dotted_suffix("com.brave.browser", "browser"));
-        assert!(!dotted_suffix("firefox", "firefox"));
-        assert!(!dotted_suffix("myfirefox", "firefox"));
-        assert!(!dotted_suffix("org.mozilla.firefox", ""));
+    fn icons_are_cached_by_app_id_and_empty_ids_are_skipped() {
+        let mut icons = IconResolver::new();
+        let apps = index(1, &["org.mozilla.firefox"]);
+        icons.ensure_all_in(&apps, ["firefox", "unknown-app", "", "firefox"]);
+        assert_eq!(icons.cache.len(), 2);
+        assert!(icons.cache.contains_key("firefox"));
+        assert!(icons.cache.contains_key("unknown-app"));
+    }
+
+    #[test]
+    fn a_new_index_revision_empties_the_cache() {
+        let mut icons = IconResolver::new();
+        icons.ensure_all_in(&index(1, &["a", "b"]), ["a", "b"]);
+        assert_eq!(icons.cache.len(), 2);
+        // Same revision: what is cached stays.
+        icons.ensure_all_in(&index(1, &["a", "b"]), ["a"]);
+        assert_eq!(icons.cache.len(), 2);
+        // A new revision: only what is asked again comes back.
+        icons.ensure_all_in(&index(2, &["a", "b"]), ["a"]);
+        assert_eq!(icons.cache.len(), 1);
+        assert!(icons.cache.contains_key("a"));
     }
 }

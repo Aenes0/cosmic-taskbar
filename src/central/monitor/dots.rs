@@ -30,7 +30,11 @@ pub fn color(index: usize, dark: bool) -> Color {
 
 /// A dot not lit.
 fn faint(dark: bool) -> Color {
-    if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.22) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.18) }
+    if dark {
+        crate::shared::design::tokens::DOT_UNLIT_DARK
+    } else {
+        crate::shared::design::tokens::DOT_UNLIT_LIGHT
+    }
 }
 
 /// The dots' size and the gap between them for an icon `icon_px` tall.

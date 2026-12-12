@@ -34,8 +34,14 @@ use crate::central::{
     },
     tiles::{Placed, Tile, icon, symbolic},
     transition::Transition,
-    panels::{place::Which, service::panel_output},
     slow::{self, Slow},
+};
+use crate::shell::{
+    client::{self, ClientEvent, ClientHandle},
+    feed::central::{self as feed, CornerState, TrayIcon},
+    proto::{
+        AppletCmd, Client, Hello, PROTO_VERSION, PanelAction, PanelWhich, ShellEvent, Topic, TrayAction,
+    },
 };
 
 /// Five columns of the grid, the gaps between them, and the panel's padding.
@@ -168,9 +174,12 @@ pub enum Message {
     Preview(Page),
     /// A right click on an icon of the bar: the popup, open on its page.
     OpenAt(Page),
-    /// When an icon shows on the bar.
     /// What the background apps say, ask or are asked.
     Tray(background::Msg),
+    /// The shell connection (the applets): its feed of what the corner draws, and when it drops.
+    Shell(ClientEvent),
+    /// A background app's icon file, read off the UI's thread (none if it could not be read).
+    TrayIcon(std::path::PathBuf, Option<widget::icon::Handle>),
     SetBarIcon(BarItem, Show),
     MoveBarIcon(BarItem, bool),
     BgDragStart(BgDrag),
@@ -282,6 +291,8 @@ pub enum Message {
     Tick,
     /// The notifications service wrote the history down: read it again.
     NotificationsChanged,
+    /// The history as read off the UI for the reading numbered so; an older reading is dropped.
+    NotificationsLoaded(u64, Vec<Notification>),
     OpenNotification(NotificationKey),
     DismissNotification(NotificationKey),
     NotificationAction(u32, String),
@@ -413,6 +424,8 @@ pub struct App {
     pub(crate) seeking: Option<f32>,
     /// Newest first.
     pub(crate) notifications: Vec<Notification>,
+    /// The number of the newest reading of the history asked for: the newest answer wins.
+    notifications_seq: u64,
     pub(crate) notif_config: NotifConfig,
     pub(crate) brightness: Option<(i32, i32)>,
     pub(crate) power: Option<PowerProfiles>,
@@ -482,12 +495,147 @@ pub struct App {
     last_closed_page: Option<String>,
     /// When an icon of a background app (or the `^` arrow) was last pressed on the bar.
     tray_pressed: Option<std::time::Instant>,
+    /// The applets' link to the shell, once up; the hosted Central has none.
+    shell: Option<ClientHandle>,
+    /// What the applet introduces itself with: built once, for the connection's key.
+    shell_hello: Option<Hello>,
+    /// Applets: how many notifications are new, as the shell counted them.
+    corner_new: Option<usize>,
+    /// Applets: the background apps on the bar, as the shell tells them.
+    tray_icons: Vec<TrayIcon>,
+    /// Applets: the icons read from the files the shell wrote, by path.
+    tray_handles: std::collections::HashMap<std::path::PathBuf, widget::icon::Handle>,
+    /// Applets: the files being read now.
+    tray_loading: std::collections::HashSet<std::path::PathBuf>,
+}
+
+/// What a click on a background app's icon asks of the hosted Central.
+pub(crate) enum TrayClick {
+    Nothing,
+    /// Its menu, as a page of the panel: by the app's key.
+    Menu(String),
+    Task(app::Task<Message>),
 }
 
 impl App {
     /// The button for a corner applet to hold: the press is by area.
     pub(crate) fn corner_view(&self) -> Element<'_, Message> {
         self.bar_button(true)
+    }
+
+    /// Everything the bar's corner draws, as the hosted Central knows it; an applet gives back
+    /// what it was last told.
+    pub(crate) fn corner_state(&self) -> CornerState {
+        let mut state = CornerState::project(self);
+        state.new_notifications = self.new_count();
+        state.tray = if self.hosted {
+            self.background
+                .on_bar()
+                .into_iter()
+                .map(|(id, handle, title)| {
+                    let (icon_name, pixmap) = feed::describe_icon(&handle);
+                    TrayIcon {
+                        id,
+                        key: self.background.key_of(id).map(str::to_owned),
+                        title,
+                        icon_name,
+                        pixmap,
+                        symbolic: handle.symbolic,
+                        menu: self.background.is_menu(id).unwrap_or(false),
+                    }
+                })
+                .collect()
+        } else {
+            self.tray_icons.clone()
+        };
+        state
+    }
+
+    /// The applet's side: what the shell says the corner shows.
+    pub(crate) fn apply_corner(&mut self, state: CornerState) {
+        state.apply(self);
+        self.corner_new = Some(state.new_notifications);
+        self.tray_icons = state.tray;
+    }
+
+    /// The files the tray's icons need that are not files already: path and content, for the host
+    /// to write before it publishes.
+    pub(crate) fn tray_files(&self) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        self.background.on_bar().iter().filter_map(|(_, handle, _)| feed::icon_file(handle)).collect()
+    }
+
+    /// A command to the shell, from an applet; nothing while the link is not up.
+    pub(crate) fn send_to_shell(&self, cmd: AppletCmd) {
+        match &self.shell {
+            Some(shell) => shell.send(cmd),
+            None => tracing::debug!("no link to the shell yet: {cmd:?} dropped"),
+        }
+    }
+
+    /// An applet's click on a background app's icon, served by the hosted Central.
+    pub(crate) fn tray_click(&mut self, action: TrayAction) -> TrayClick {
+        let menu = |app: &Self, id| {
+            app.background.key_of(id).map_or(TrayClick::Nothing, |key| TrayClick::Menu(key.to_owned()))
+        };
+        match action {
+            TrayAction::Activate(id) => match self.background.is_menu(id) {
+                None => TrayClick::Nothing,
+                Some(true) => menu(self, id),
+                Some(false) => TrayClick::Task(self.background.activate(id)),
+            },
+            TrayAction::Secondary(id) => menu(self, id),
+            TrayAction::Scroll(id, delta) => TrayClick::Task(self.background.scroll(id, delta)),
+        }
+    }
+
+    /// The background apps on the bar: the Central's own, or, in an applet, those the shell told
+    /// of, with the icons read so far.
+    fn bar_apps(&self) -> Vec<(usize, widget::icon::Handle, String)> {
+        if self.hosted {
+            return self.background.on_bar();
+        }
+        self.tray_icons
+            .iter()
+            .map(|app| {
+                let handle = tray_icon_path(app)
+                    .and_then(|path| self.tray_handles.get(&path))
+                    .cloned()
+                    .unwrap_or_else(|| icon("application-default"));
+                (app.id, handle, app.title.clone())
+            })
+            .collect()
+    }
+
+    /// Reads, off the UI's thread, the icons of the apps on the bar not read yet.
+    fn load_tray_icons(&mut self) -> app::Task<Message> {
+        let wanted: std::collections::HashSet<std::path::PathBuf> =
+            self.tray_icons.iter().filter_map(tray_icon_path).collect();
+        self.tray_handles.retain(|path, _| wanted.contains(path));
+        let mut tasks = Vec::new();
+        for app in &self.tray_icons {
+            let Some(path) = tray_icon_path(app) else {
+                continue;
+            };
+            if self.tray_handles.contains_key(&path) || !self.tray_loading.insert(path.clone()) {
+                continue;
+            }
+            let (pixmap, symbolic) = (app.pixmap.clone(), app.symbolic);
+            tasks.push(Task::future(async move {
+                let file = path.clone();
+                let handle = tokio::task::spawn_blocking(move || read_tray_icon(&file, pixmap, symbolic))
+                    .await
+                    .ok()
+                    .flatten();
+                cosmic::action::app(Message::TrayIcon(path, handle))
+            }));
+        }
+        Task::batch(tasks)
+    }
+
+    /// An app with nothing set, for the tests.
+    #[cfg(test)]
+    pub(crate) fn idle_for_test() -> Self {
+        Self::default()
     }
 
     /// System bar items that can be shown and reordered on the bar, including
@@ -578,7 +726,7 @@ impl App {
         let item_gap = f32::from((self.bar_spacing.gap() / 2).max(1));
         let icon_unit = size + 8.0;
 
-        let sni_ids: Vec<usize> = self.background.on_bar().into_iter().map(|(id, _, _)| id).collect();
+        let sni_ids: Vec<usize> = self.bar_apps().into_iter().map(|(id, _, _)| id).collect();
         let ordered_items = self.panel_icons.ordered(&self.reorderable_bar_items());
 
         let max_len = applet
@@ -755,7 +903,7 @@ impl App {
 
         // The background apps picked for the bar: each with its own hover
         // highlight, left click activates/opens menu, right click opens its menu.
-        for (id, handle, _name) in self.background.on_bar() {
+        for (id, handle, _name) in self.bar_apps() {
             if !fit_sni.contains(&id) {
                 continue;
             }
@@ -838,9 +986,9 @@ impl App {
                     if let Some(state) = active_tiles.get(&Tile::Power) {
                         let color: fn(&cosmic::Theme) -> iced::Color =
                             match self.power.as_ref().map(|p| p.active.as_str()) {
-                                Some("power-saver") => |_| iced::Color::from_rgb(0.30, 0.82, 0.50),
-                                Some("performance") => |_| iced::Color::from_rgb(0.95, 0.35, 0.35),
-                                _ => |_| iced::Color::from_rgb(0.96, 0.78, 0.25),
+                                Some("power-saver") => |_| crate::shared::design::tokens::PROFILE_SAVER,
+                                Some("performance") => |_| crate::shared::design::tokens::PROFILE_PERFORMANCE,
+                                _ => |_| crate::shared::design::tokens::PROFILE_BALANCED,
                             };
                         let glyph = size * 7 / 8;
                         let content: Element<'static, Message> = widget::container(
@@ -1021,7 +1169,7 @@ impl App {
     }
 
     pub(crate) fn new_count(&self) -> usize {
-        self.notifications.iter().filter(|n| self.is_new(n)).count()
+        self.corner_new.unwrap_or_else(|| self.notifications.iter().filter(|n| self.is_new(n)).count())
     }
 
     fn stream_mut(&mut self, app: &str) -> Option<&mut audio::Stream> {
@@ -1078,9 +1226,7 @@ impl App {
     /// The panel, for the panels' host: never on the bar, never opening by
     /// itself; what it read at start is all it waits for.
     pub(crate) fn hosted(core: app::Core) -> Self {
-        let (mut app, _) = <Self as cosmic::Application>::init(core, ());
-        app.hosted = true;
-        app
+        init_with(core, false, true).0
     }
 
     /// The host's surface it shows on, while it shows.
@@ -1133,15 +1279,49 @@ impl App {
     }
 
     /// What the host runs once at start, as init would: the brightness,
-    /// read a while later, in the background.
+    /// read a while later, and the icon files, both in the background.
     pub(crate) fn warm_up(&self) -> app::Task<Message> {
-        read_brightness(BRIGHTNESS_AFTER)
+        // Once; nothing repeats.
+        Task::batch([read_brightness(BRIGHTNESS_AFTER), warm_symbols()])
+    }
+
+    /// Everything the system tells the corners and the panel, read once for every bar, open or
+    /// not: held by the hosted Central, never by an applet (which gets it from the shell's feed).
+    pub(crate) fn data_subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = vec![
+            services::subscription().map(Message::Update),
+            services::settings_subscription().map(|()| Message::SettingsChanged),
+            cosmic_settings_accessibility_subscription::subscription().map(Message::ScreenReader),
+            media::subscription().map(Message::Media),
+            audio::privacy_subscription().map(Message::Privacy),
+            notifications::subscription().map(|()| Message::NotificationsChanged),
+            crate::central::clipboard::subscription().map(|()| Message::ClipboardChanged),
+            self.lasting_subscription(),
+        ];
+        if self.dnd_until.is_some() {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(20)).map(|_| Message::CheckDoNotDisturb),
+            );
+        }
+        // Poll camera status: every 2s while the camera page is open or Iriun
+        // is active, and every 4s when the camera icon can appear on a bar, so
+        // toggling Iriun on/off from the popup or CLI always updates the bar icon.
+        if (self.popup.is_some() && self.page == Some(Page::Camera)) || self.camera.on {
+            subscriptions
+                .push(iced::time::every(Duration::from_secs(2)).map(|_| Message::ReadCamera));
+        } else if Tile::Camera.available()
+            && self.panel_icons.get(BarItem::Tile(Tile::Camera)) != Show::Never
+        {
+            subscriptions
+                .push(iced::time::every(Duration::from_secs(4)).map(|_| Message::ReadCamera));
+        }
+        Subscription::batch(subscriptions)
     }
 
     /// What stays connected in the host while the panel is closed too, so
     /// as not to connect again at each opening: the accessibility protocol,
     /// when a tile needs it.
-    pub(crate) fn lasting_subscription(&self) -> Subscription<Message> {
+    fn lasting_subscription(&self) -> Subscription<Message> {
         // The background apps' icons stay known, for the bar and the strip.
         let tray = self.background.subscription(&self.core, self.tray_menu_shown()).map(Message::Tray);
         if self.wants_a11y() {
@@ -1198,16 +1378,30 @@ impl App {
             Msg::Token(update) => self.background.token(update),
             Msg::BarPress(id) => {
                 self.tray_pressed = Some(std::time::Instant::now());
+                if !self.hosted {
+                    // A menu opens as a page of the panel, on this applet's screen; anything else
+                    // is the app's own action, which the shell runs.
+                    let app = self.tray_icons.iter().find(|app| app.id == id);
+                    let cmd = match app.and_then(|app| app.menu.then_some(app.key.as_ref()).flatten()) {
+                        Some(key) => AppletCmd::Panel {
+                            which: PanelWhich::Central,
+                            action: PanelAction::Open(format!("tray:{key}")),
+                        },
+                        None => AppletCmd::Tray(TrayAction::Activate(id)),
+                    };
+                    self.send_to_shell(cmd);
+                    return Task::none();
+                }
                 self.tray(Msg::Activate(id))
             }
             Msg::BarArrow => {
                 self.tray_pressed = Some(std::time::Instant::now());
                 if !self.hosted {
-                    return ask_host(crate::central::panels::service::open(
-                        Which::Central,
-                        panel_output(),
-                        self.background_wire_page(),
-                    ));
+                    self.send_to_shell(AppletCmd::Panel {
+                        which: PanelWhich::Central,
+                        action: PanelAction::Open(self.background_wire_page()),
+                    });
+                    return Task::none();
                 }
                 if self.popup.is_some() {
                     if self.page == Some(Page::Background) {
@@ -1239,21 +1433,21 @@ impl App {
                 }
             },
             Msg::OpenMenu(id) => {
+                // From the bar: the shell shows it, on the app's key.
+                if !self.hosted {
+                    match self.tray_icons.iter().find(|app| app.id == id).and_then(|app| app.key.as_ref()) {
+                        Some(key) => self.send_to_shell(AppletCmd::Panel {
+                            which: PanelWhich::Central,
+                            action: PanelAction::Open(format!("tray:{key}")),
+                        }),
+                        None => tracing::debug!("the tray app {id} has no key yet: no menu to open"),
+                    }
+                    return Task::none();
+                }
                 if self.popup.is_some() {
                     return self.open_tray_menu(id);
                 }
-                // From the bar: the panels' host shows it, on the app's key.
-                let Some(key) = self.background.key_of(id).map(str::to_owned) else {
-                    return Task::none();
-                };
-                if self.hosted {
-                    return Task::none();
-                }
-                ask_host(crate::central::panels::service::open(
-                    Which::Central,
-                    panel_output(),
-                    format!("tray:{key}"),
-                ))
+                Task::none()
             }
             Msg::Toggle(id) => {
                 self.background.toggle(id);
@@ -1270,7 +1464,9 @@ impl App {
     /// compositor's rendering for up to ~170 ms (measured), so only for the
     /// tiles that show what it tells.
     fn wants_a11y(&self) -> bool {
-        wants_a11y(self.hosted, &self.tiles, |tile| self.panel_icons.get(BarItem::Tile(tile)) != Show::Never)
+        // Only the hosted Central reads it, for the panel's tiles and the bar's alike.
+        let on_bar = |tile| self.panel_icons.get(BarItem::Tile(tile)) != Show::Never;
+        self.hosted && (wants_a11y(true, &self.tiles, on_bar) || wants_a11y(false, &self.tiles, on_bar))
     }
 
     /// Turns to a page while it shows; asking for the same page (or same tray
@@ -1322,20 +1518,15 @@ impl App {
         self.hot_edge = s.hot_edge;
     }
 
-    /// Reloads all user-configurable settings from disk (`cosmic_config`).
-    fn reload_settings(&mut self) {
-        self.apply_settings(SettingsSnapshot::load());
+    /// Reloads all user-configurable settings from disk (`cosmic_config`), off the UI.
+    fn reload_settings(&mut self) -> app::Task<Message> {
+        load_settings()
     }
 
     /// What opening reads, the panel on its main page.
     fn opened(&mut self) -> app::Task<Message> {
         // Refresh disk settings asynchronously so the first frame renders immediately.
-        let settings = Task::future(async {
-            match tokio::task::spawn_blocking(SettingsSnapshot::load).await {
-                Ok(snapshot) => cosmic::action::app(Message::SettingsLoaded(Box::new(snapshot))),
-                Err(_) => cosmic::action::app(Message::None),
-            }
-        });
+        let settings = load_settings();
         self.page = Some(Page::Main);
         self.calendar_month = crate::central::calendar::Month::now();
         self.fold_for_room();
@@ -1606,12 +1797,31 @@ fn load_clipboard(opened: bool) -> app::Task<Message> {
     })
 }
 
-/// Hands a request to the panels' host, not waiting on it.
-fn ask_host(asking: impl Future<Output = ()> + Send + 'static) -> app::Task<Message> {
-    Task::future(async move {
-        asking.await;
-        cosmic::action::app(Message::None)
-    })
+/// The file an app's icon is read from: its path, or its pixels'.
+fn tray_icon_path(app: &TrayIcon) -> Option<std::path::PathBuf> {
+    app.pixmap
+        .as_ref()
+        .map(|(_, _, path)| path.clone())
+        .or_else(|| app.icon_name.as_ref().map(std::path::PathBuf::from))
+}
+
+/// An app's icon from the file the shell wrote or named (blocking: off the UI's thread).
+fn read_tray_icon(
+    path: &std::path::Path,
+    pixmap: Option<(u32, u32, std::path::PathBuf)>,
+    symbolic: bool,
+) -> Option<widget::icon::Handle> {
+    let Some((width, height, file)) = pixmap else {
+        return Some(widget::icon::from_path(path.to_path_buf()).symbolic(symbolic));
+    };
+    let pixels = std::fs::read(&file)
+        .inspect_err(|err| tracing::warn!("cannot read the tray icon {}: {err}", file.display()))
+        .ok()?;
+    if pixels.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        tracing::warn!("the tray icon {} is not {width}x{height} pixels", file.display());
+        return None;
+    }
+    Some(widget::icon::from_raster_pixels(width, height, pixels))
 }
 
 fn spawn(program: &str, args: &[&str]) {
@@ -1633,38 +1843,26 @@ fn resolve_self_exe() -> std::path::PathBuf {
         .unwrap_or_else(|_| std::path::PathBuf::from("cosmic-taskbar"))
 }
 
-pub(crate) fn spawn_control_panel_section(section: Option<&str>) {
-    let exe = resolve_self_exe();
-    let mut command = std::process::Command::new(&exe);
-    command.arg("control-panel");
-    if let Some(sec) = section {
-        command.args(["--section", sec]);
+/// What `control-panel` is run with: `--section <name>` when one is asked for.
+fn control_panel_args(section: Option<&str>) -> Vec<String> {
+    let mut args = vec!["control-panel".to_owned()];
+    if let Some(section) = section {
+        args.extend(["--section".to_owned(), section.to_owned()]);
     }
-    command.env_remove("ICED_BACKEND");
-    command.env_remove("TOKIO_WORKER_THREADS");
-    for (key, _) in std::env::vars_os() {
-        let name = key.to_string_lossy();
-        if name == "WAYLAND_SOCKET"
-            || name == "X_PRIVILEGED_WAYLAND_SOCKET"
-            || name.starts_with("COSMIC_PANEL_")
-        {
-            command.env_remove(&key);
-        }
-    }
-    command.stdin(std::process::Stdio::null());
-    match command.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-        }
-        Err(err) => tracing::error!("cannot run control-panel ({}): {err}", exe.display()),
-    }
+    args
 }
 
-/// How the camera is, off the UI's thread: systemctl and a file.
+/// Opens the Control Panel (this program again): `shared::spawn::command`, which gives it the
+/// session's environment, not the panel's (no ICED_BACKEND, WAYLAND_SOCKET, COSMIC_PANEL_…).
+pub(crate) fn spawn_control_panel_section(section: Option<&str>) {
+    let exe = resolve_self_exe();
+    crate::shared::spawn::command(&exe.to_string_lossy(), &control_panel_args(section));
+}
+
+/// How the camera is, off the UI's thread: systemctl and a file. Not asked whether the tile is
+/// available first: `camera_installed` only holds what was last found, and what this finds is
+/// what it will hold (an empty camera changes nothing on screen).
 fn read_camera() -> app::Task<Message> {
-    if !Tile::Camera.available() {
-        return Task::none();
-    }
     Task::future(async { cosmic::action::app(Message::Camera(services::camera().await)) })
 }
 
@@ -1730,14 +1928,13 @@ fn listens_to_window_presses(corner: bool) -> bool {
 /// The applet embedded in a corner applet: its press comes by area, and the
 /// view is the button without a window of its own.
 pub(crate) fn in_corner(core: app::Core) -> (App, app::Task<Message>) {
-    init_with(core, true)
+    init_with(core, true, false)
 }
 
-fn init_with(mut core: app::Core, corner: bool) -> (App, app::Task<Message>) {
+fn init_with(mut core: app::Core, corner: bool, hosted: bool) -> (App, app::Task<Message>) {
     // See-through, but no blur behind: the theme stays transparent while any
     // kind is set, and only layer surfaces, which there are none of here, blur.
     core.set_auto_blur(cosmic::core::Auto::System.into());
-    let tiles = load_tiles();
     // COSMIC_QS_PREVIEW_SELECT=4 picks that item while editing, to see
     // its sizes and handle.
     let selected_tile = std::env::var("COSMIC_QS_PREVIEW_SELECT")
@@ -1745,8 +1942,24 @@ fn init_with(mut core: app::Core, corner: bool) -> (App, app::Task<Message>) {
         .and_then(|i| i.parse().ok());
     // COSMIC_QS_PREVIEW_ADDING=1 shows what can be added, while editing.
     let adding = std::env::var("COSMIC_QS_PREVIEW_ADDING").is_ok_and(|v| v == "1");
+    // The applets read nothing: what the corner draws comes from the shell's feed.
+    if !hosted {
+        let hello = Hello {
+            version: PROTO_VERSION,
+            client: Client::Corner,
+            output: core.applet.output_name.clone(),
+            pid: std::process::id(),
+            env: client::own_env(),
+        };
+        let app = App { corner, core, adding, selected_tile, shell_hello: Some(hello), ..App::default() };
+        // Not through the host's start-up: the icon files are found here, and the message that
+        // ends it only has the view drawn again, with the ones the theme lacked.
+        return (app, Task::batch([preview_task(preview_page()), warm_symbols()]));
+    }
+    let tiles = load_tiles();
     let app = App {
         corner,
+        hosted,
         core,
         adding,
         selected_tile,
@@ -1769,25 +1982,63 @@ fn init_with(mut core: app::Core, corner: bool) -> (App, app::Task<Message>) {
         brightness: services::remembered_brightness(),
         ..App::default()
     };
-    // COSMIC_QS_PREVIEW=sound opens the popup on that page by itself, to
-    // take screenshots without clicking the panel.
-    // COSMIC_QS_PREVIEW_OUTPUT=DP-3 keeps it to the panel on that screen.
+    // For the bar's icon, before the popup first opens.
+    (app, Task::batch([preview_task(preview_page()), read_camera(), read_brightness(BRIGHTNESS_AFTER)]))
+}
+
+/// The settings read from disk by the settings thread, after the writes already queued, and handed
+/// back as `SettingsLoaded`.
+fn load_settings() -> app::Task<Message> {
+    Task::future(async {
+        match services::settings_io_call(SettingsSnapshot::load).await {
+            Some(snapshot) => cosmic::action::app(Message::SettingsLoaded(Box::new(snapshot))),
+            None => cosmic::action::app(Message::None),
+        }
+    })
+}
+
+/// The notifications history read off the UI; the answer carries `seq` to tell which reading it is.
+fn load_notifications(seq: u64) -> app::Task<Message> {
+    Task::future(async move {
+        match tokio::task::spawn_blocking(notifications::load).await {
+            Ok(list) => cosmic::action::app(Message::NotificationsLoaded(seq, list)),
+            Err(_) => cosmic::action::app(Message::None),
+        }
+    })
+}
+
+/// The icon files the tiles draw with, found once off the UI thread (see `services::symbol_file`);
+/// the message at the end only has the view drawn again.
+fn warm_symbols() -> app::Task<Message> {
+    Task::future(async {
+        // The camera and Hot Edge are looked for in the background too (it returns at once).
+        services::warm_installed();
+        _ = tokio::task::spawn_blocking(services::build_symbol_index).await;
+        cosmic::action::app(Message::None)
+    })
+}
+
+/// COSMIC_QS_PREVIEW=sound opens the popup on that page by itself, to
+/// take screenshots without clicking the panel.
+/// COSMIC_QS_PREVIEW_OUTPUT=DP-3 keeps it to the panel on that screen.
+fn preview_page() -> Option<Page> {
     let on_output = std::env::var("COSMIC_QS_PREVIEW_OUTPUT").map_or(true, |output| {
         std::env::var("COSMIC_PANEL_OUTPUT").is_ok_and(|panel| panel == output)
     });
-    let preview = std::env::var("COSMIC_QS_PREVIEW")
+    std::env::var("COSMIC_QS_PREVIEW")
         .ok()
         .filter(|_| on_output)
-        .and_then(|name| Page::from_name(&name));
-    let task = match preview {
+        .and_then(|name| Page::from_name(&name))
+}
+
+fn preview_task(preview: Option<Page>) -> app::Task<Message> {
+    match preview {
         Some(page) => Task::future(async move {
             tokio::time::sleep(Duration::from_millis(1500)).await;
             cosmic::action::app(Message::Preview(page))
         }),
         None => Task::none(),
-    };
-    // For the bar's icon, before the popup first opens.
-    (app, Task::batch([task, read_camera(), read_brightness(BRIGHTNESS_AFTER)]))
+    }
 }
 
 impl cosmic::Application for App {
@@ -1797,7 +2048,7 @@ impl cosmic::Application for App {
     const APP_ID: &'static str = crate::central::APP_ID;
 
     fn init(core: app::Core, _flags: ()) -> (Self, app::Task<Message>) {
-        init_with(core, false)
+        init_with(core, false, false)
     }
 
     fn core(&self) -> &app::Core {
@@ -1817,7 +2068,8 @@ impl cosmic::Application for App {
             Message::TogglePopup => {
                 // On the bar, the host shows it; hosted, the host opens it.
                 if !self.hosted {
-                    return ask_host(crate::central::panels::service::toggle(Which::Central, panel_output()));
+                    self.send_to_shell(AppletCmd::Panel { which: PanelWhich::Central, action: PanelAction::Toggle });
+                    return Task::none();
                 }
                 if self.popup.is_some() {
                     return self.close_popup();
@@ -1840,8 +2092,11 @@ impl cosmic::Application for App {
             }
             Message::Preview(page) => {
                 if !self.hosted {
-                    let open = crate::central::panels::service::open(Which::Central, panel_output(), page.name().to_owned());
-                    return ask_host(open);
+                    self.send_to_shell(AppletCmd::Panel {
+                        which: PanelWhich::Central,
+                        action: PanelAction::Open(page.name().to_owned()),
+                    });
+                    return Task::none();
                 }
                 if self.popup.is_some() {
                     return self.update(Message::ShowPage(page));
@@ -2322,7 +2577,7 @@ impl cosmic::Application for App {
             Message::Inhibited(cookie) => self.inhibit = cookie,
             Message::SettingsChanged => {
                 // What another screen's applet or the Control Panel saved.
-                self.reload_settings();
+                return self.reload_settings();
             }
             Message::SettingsLoaded(snapshot) => {
                 self.apply_settings(*snapshot);
@@ -2512,7 +2767,15 @@ impl cosmic::Application for App {
                 }
             }
             Message::Tick => {}
-            Message::NotificationsChanged => self.notifications = notifications::load(),
+            Message::NotificationsChanged => {
+                self.notifications_seq += 1;
+                return load_notifications(self.notifications_seq);
+            }
+            Message::NotificationsLoaded(seq, list) => {
+                if seq == self.notifications_seq {
+                    self.notifications = list;
+                }
+            }
             Message::OpenNotification(key) => {
                 let (id, restored) = key;
                 if restored {
@@ -2764,23 +3027,46 @@ impl cosmic::Application for App {
                     return self.update(Message::SetBrightness(percent));
                 }
             }
+            Message::Shell(event) => match event {
+                ClientEvent::Ready(handle) => {
+                    // The outbox sends it again at each reconnection.
+                    handle.send(AppletCmd::Subscribe(vec![Topic::Central]));
+                    self.shell = Some(handle);
+                }
+                ClientEvent::Up | ClientEvent::Down => {}
+                // The revision starts over when the shell does: every feed counts.
+                ClientEvent::Event(ShellEvent::Feed { topic: Topic::Central, body, .. }) => {
+                    match serde_json::from_value::<CornerState>(body) {
+                        Ok(state) => {
+                            self.apply_corner(state);
+                            return self.load_tray_icons();
+                        }
+                        Err(err) => tracing::warn!("the Central's feed does not read: {err}"),
+                    }
+                }
+                ClientEvent::Event(_) => {}
+            },
+            Message::TrayIcon(path, handle) => {
+                self.tray_loading.remove(&path);
+                if let Some(handle) = handle {
+                    self.tray_handles.insert(path, handle);
+                }
+            }
             Message::None => {}
         }
         Task::none()
     }
 
+    /// What the surface itself needs, while it shows: the system's services are `data_subscription`'s,
+    /// which only the hosted Central holds, for all of the bars.
     fn subscription(&self) -> Subscription<Message> {
-        let mut subscriptions = vec![
-            services::subscription().map(Message::Update),
-            services::settings_subscription().map(|()| Message::SettingsChanged),
-            workspaces::subscription().map(Message::Workspaces),
-            cosmic_settings_accessibility_subscription::subscription().map(Message::ScreenReader),
-            media::subscription().map(Message::Media),
-            audio::privacy_subscription().map(Message::Privacy),
-            notifications::subscription().map(|()| Message::NotificationsChanged),
-            crate::central::clipboard::subscription().map(|()| Message::ClipboardChanged),
-        ];
-        subscriptions.push(self.lasting_subscription());
+        let mut subscriptions = vec![workspaces::subscription().map(Message::Workspaces)];
+        // An applet's link to the shell, keyed by who it is (its screen).
+        if !self.hosted
+            && let Some(hello) = &self.shell_hello
+        {
+            subscriptions.push(client::subscription(hello.clone()).map(Message::Shell));
+        }
         // The screen's size, for the popup's height.
         subscriptions.push(event::listen_with(|event, _, _| {
             use iced::event::wayland::{Event as Wayland, OutputEvent};
@@ -2823,27 +3109,9 @@ impl cosmic::Application for App {
                 _ => None,
             }));
         }
+        // The clock is the applet's own, not the shell's.
         if self.panel_icons.get(BarItem::Clock) != Show::Never {
             subscriptions.push(crate::central::calendar::minutes().map(|()| Message::ClockTick));
-        }
-        if self.dnd_until.is_some() {
-            subscriptions.push(
-                iced::time::every(Duration::from_secs(20)).map(|_| Message::CheckDoNotDisturb),
-            );
-        }
-        // Poll camera status: every 2s while the camera page is open or Iriun
-        // is active (both in the popup host and on the bar applet), and every
-        // 4s on the bar when the camera icon can appear so toggling Iriun
-        // on/off from the popup or CLI always updates the bar icon.
-        if (self.popup.is_some() && self.page == Some(Page::Camera)) || self.camera.on {
-            subscriptions
-                .push(iced::time::every(Duration::from_secs(2)).map(|_| Message::ReadCamera));
-        } else if !self.hosted
-            && Tile::Camera.available()
-            && self.panel_icons.get(BarItem::Tile(Tile::Camera)) != Show::Never
-        {
-            subscriptions
-                .push(iced::time::every(Duration::from_secs(4)).map(|_| Message::ReadCamera));
         }
         if self.popup.is_some() && self.shown_media().is_some_and(|m| m.playing) {
             subscriptions
@@ -2924,11 +3192,7 @@ impl cosmic::Application for App {
                                             width: 1.0,
                                             color: cosmic.accent_color().into(),
                                         },
-                                        shadow: iced::Shadow {
-                                            color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                                            offset: iced::Vector::new(0.0, 6.0),
-                                            blur_radius: 24.0,
-                                        },
+                                        shadow: crate::shared::design::tokens::flyout_shadow(),
                                         ..Default::default()
                                     }
                                 })),
@@ -2988,6 +3252,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_control_panel_is_run_with_its_section_when_asked() {
+        assert_eq!(control_panel_args(None), ["control-panel"]);
+        assert_eq!(control_panel_args(Some("monitor")), ["control-panel", "--section", "monitor"]);
+    }
+
+    #[test]
     fn corner_does_not_listen_to_window_presses() {
         assert!(!listens_to_window_presses(true));
         assert!(listens_to_window_presses(false));
@@ -3030,5 +3300,158 @@ mod tests {
     #[test]
     fn the_camera_is_not_on_the_panel_at_first() {
         assert!(!default_tiles().iter().any(|p| p.kind == Kind::Tile(Tile::Camera)));
+    }
+
+    /// A Central as the panels' host makes it, without reading or writing the user's settings
+    /// (`init_with` writes the tiles' grid).
+    fn hosted_for_test() -> App {
+        App { hosted: true, tiles: default_tiles(), ..App::default() }
+    }
+
+    /// MEASURE: what the Central's first mounting costs on the UI thread (the surface's
+    /// confirmation window is `surfaces::CONFIRM`). Prints the numbers (`--nocapture`).
+    #[test]
+    fn measure_the_first_mount_of_the_central() {
+        use super::probe;
+        // As the host's start-up does, off the UI thread (here, before the mounting).
+        crate::central::services::build_symbol_index();
+        let mut app = hosted_for_test();
+        let id = window::Id::unique();
+        let t = std::time::Instant::now();
+        let _tasks = app.show_hosted(id, None, Some(1080));
+        println!("MEASURE central: show_hosted() on the UI thread {:.1} ms", probe::ms(t));
+        probe::warm_fonts();
+        let mut renderer = probe::renderer();
+        let mut cache = cosmic::iced::runtime::user_interface::Cache::default();
+        for n in 1..=5 {
+            if n == 4 {
+                cache = cosmic::iced::runtime::user_interface::Cache::default();
+                println!("MEASURE central: fresh cache, same renderer");
+            }
+            if n == 5 {
+                cache = cosmic::iced::runtime::user_interface::Cache::default();
+                renderer = probe::renderer();
+                println!("MEASURE central: fresh cache, NEW renderer");
+            }
+            let (frame, next) = probe::frame(
+                || cosmic::Application::view_window(&app, id),
+                &mut renderer,
+                cache,
+            );
+            cache = next;
+            println!(
+                "MEASURE central frame #{n}: view {:.1} ms, layout {:.1} ms, raster {:.1} ms = {:.1} ms",
+                frame.view, frame.layout, frame.raster, frame.total()
+            );
+            // Only what does not depend on the machine: a frame that takes seconds is a defect.
+            assert!(frame.total() < 5000.0, "the central's frame #{n} took {:.0} ms", frame.total());
+        }
+    }
+}
+
+/// What the tests of a panel's first mounting measure with: one frame of its view, built, laid
+/// out and drawn with the CPU renderer (tiny-skia stands for the shell's own, as in the start
+/// menu's measurements). Nothing here touches the user's files.
+#[cfg(test)]
+pub(crate) mod probe {
+    use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+    use std::time::Instant;
+
+    /// The screen the panels' surface covers.
+    const SCREEN: cosmic::iced::Size = cosmic::iced::Size::new(1920.0, 1080.0);
+
+    pub(crate) fn ms(since: Instant) -> f64 {
+        since.elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub(crate) fn renderer() -> cosmic::Renderer {
+        cosmic::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            cosmic::iced::Font::default(),
+            cosmic::iced::Pixels(14.0),
+        ))
+    }
+
+    /// The milliseconds a frame took, by step.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Frame {
+        pub(crate) view: f64,
+        pub(crate) layout: f64,
+        pub(crate) raster: f64,
+    }
+
+    impl Frame {
+        pub(crate) fn total(self) -> f64 {
+            self.view + self.layout + self.raster
+        }
+    }
+
+    fn style() -> cosmic::iced::advanced::renderer::Style {
+        cosmic::iced::advanced::renderer::Style {
+            icon_color: cosmic::iced::Color::WHITE,
+            text_color: cosmic::iced::Color::WHITE,
+            scale_factor: 1.0,
+        }
+    }
+
+    /// The fonts are the process's: a text of its own warms them, as the bar's does in the shell.
+    pub(crate) fn warm_fonts() {
+        let mut other = renderer();
+        let text: cosmic::Element<'_, ()> = cosmic::widget::column::with_children(vec![
+            cosmic::widget::text("Aplicativos fixados").into(),
+            cosmic::widget::text::body("Rede 0123456789 %:.").font(cosmic::font::semibold()).into(),
+            cosmic::widget::text::title3("Rede").font(cosmic::font::bold()).into(),
+            cosmic::widget::text::caption("Wi-Fi conectado").into(),
+        ])
+        .into();
+        let mut ui = UserInterface::build(
+            text,
+            cosmic::iced::Size::new(400.0, 100.0),
+            Cache::default(),
+            &mut other,
+        );
+        ui.draw(
+            &mut other,
+            &cosmic::Theme::dark(),
+            &style(),
+            cosmic::iced::mouse::Cursor::Unavailable,
+        );
+    }
+
+    /// One frame of what `view` builds; the cache goes to the next frame, as the runtime's does.
+    pub(crate) fn frame<'a, M: 'a>(
+        view: impl FnOnce() -> cosmic::Element<'a, M>,
+        renderer: &mut cosmic::Renderer,
+        cache: Cache,
+    ) -> (Frame, Cache) {
+        let t = Instant::now();
+        let element = view();
+        let view = ms(t);
+        let t = Instant::now();
+        let mut ui = UserInterface::build(element, SCREEN, cache, renderer);
+        let layout = ms(t);
+        ui.draw(
+            renderer,
+            &cosmic::Theme::dark(),
+            &style(),
+            cosmic::iced::mouse::Cursor::Unavailable,
+        );
+        let cosmic::Renderer::Secondary(inner) = renderer else {
+            unreachable!("tiny-skia")
+        };
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(1920, 1080).expect("pixmap");
+        let mut mask = resvg::tiny_skia::Mask::new(1920, 1080).expect("mask");
+        let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
+            cosmic::iced::Size::new(1920, 1080),
+            1.0,
+        );
+        let t = Instant::now();
+        inner.draw(
+            &mut pixmap.as_mut(),
+            &mut mask,
+            &viewport,
+            &[cosmic::iced::Rectangle::with_size(SCREEN)],
+            cosmic::iced::Color::TRANSPARENT,
+        );
+        (Frame { view, layout, raster: ms(t) }, ui.into_cache())
     }
 }

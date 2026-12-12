@@ -13,7 +13,7 @@ use cosmic::{
 };
 
 use crate::start::{
-    menu::{Palette, flat_class, spawn_clean},
+    menu::{Palette, flat_class, self_exe, spawn_clean},
     texts::texts,
 };
 
@@ -31,7 +31,8 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// Does it; the menu closes after, unless it opened the power one.
+    /// Does it; the menu closes after, unless it opened the power one. `Search` is the menu's own
+    /// message (it shows the search), so there is nothing to start for it here.
     pub fn run(&self) {
         match self {
             Tool::Run(program, args) => {
@@ -46,14 +47,9 @@ impl Tool {
                     None => spawn_clean("cosmic-term", &[]),
                 }
             }
-            Tool::Search => spawn_clean(&crate::start::menu::self_exe().to_string_lossy(), &["--menu"]),
-            Tool::ShowDesktop => {
-                spawn_clean(&crate::start::menu::self_exe().to_string_lossy(), &["--show-desktop"]);
-            }
-            Tool::ControlPanel => {
-                spawn_clean(&crate::start::menu::self_exe().to_string_lossy(), &["control-panel"]);
-            }
-            Tool::PowerMenu => {}
+            Tool::ShowDesktop => spawn_clean(&self_exe().to_string_lossy(), &["--show-desktop"]),
+            Tool::ControlPanel => spawn_clean(&self_exe().to_string_lossy(), &["control-panel"]),
+            Tool::Search | Tool::PowerMenu => {}
         }
     }
 }

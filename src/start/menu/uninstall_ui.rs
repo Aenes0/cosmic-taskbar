@@ -2,6 +2,7 @@
 
 //! The uninstall dialog: its phases (pure, tested) and its card.
 
+use crate::shared::design::tokens as tok;
 use cosmic::{
     Element,
     iced::{Alignment, Background, Border, Color, Length, widget::text::Wrapping},
@@ -149,9 +150,9 @@ fn kind_class(p: Palette, kind: Kind) -> theme::Button {
         let (background, text_color, border_width) = match kind {
             Kind::Danger => (
                 shade(
-                    Color::from_rgb(0.80, 0.18, 0.18),
-                    Color::from_rgb(0.70, 0.14, 0.14),
-                    Color::from_rgb(0.60, 0.11, 0.11),
+                    tok::DANGER,
+                    tok::DANGER_HOVER,
+                    tok::DANGER_PRESSED,
                 ),
                 Color::WHITE,
                 0.0,
@@ -172,7 +173,7 @@ fn kind_class(p: Palette, kind: Kind) -> theme::Button {
         };
         button::Style {
             background: Some(Background::Color(background)),
-            border_radius: 6.0.into(),
+            border_radius: tok::RADIUS_BUTTON.into(),
             border_width,
             border_color: p.border,
             text_color: Some(text_color),
@@ -222,7 +223,7 @@ fn panel<'a>(content: impl Into<Element<'a, Message>>, p: Palette) -> Element<'a
             widget::container::Style {
                 background: Some(Background::Color(p.field)),
                 border: Border {
-                    radius: 8.0.into(),
+                    radius: tok::RADIUS_ITEM.into(),
                     width: 1.0,
                     color: p.border,
                 },
@@ -243,7 +244,7 @@ fn chip<'a>(name: String, p: Palette) -> Element<'a, Message> {
                     ..p.accent
                 })),
                 border: Border {
-                    radius: 10.0.into(),
+                    radius: tok::CARD_RADIUS.into(),
                     ..Default::default()
                 },
                 ..Default::default()

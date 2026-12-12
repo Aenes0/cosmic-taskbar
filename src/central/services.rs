@@ -14,7 +14,6 @@ use cosmic::{
 };
 use futures::{SinkExt, StreamExt, channel::mpsc};
 use tokio::{io::AsyncBufReadExt, process::Command};
-use tokio::sync::OnceCell;
 
 use crate::central::latest::Latest;
 use zbus::{
@@ -196,7 +195,7 @@ impl Service {
     }
 
     async fn bus(self) -> zbus::Result<zbus::Connection> {
-        zbus::Connection::system().await
+        crate::shell::dbus::system().await
     }
 
     async fn read(self, conn: &zbus::Connection) -> Update {
@@ -665,7 +664,7 @@ async fn saved_wifi(conn: &zbus::Connection) -> zbus::Result<HashMap<String, Own
 
 /// The networks in reach, the one in use first, then saved ones, then by signal.
 pub async fn wifi_networks(scan: bool) -> zbus::Result<Option<WifiNetworks>> {
-    let conn = zbus::Connection::system().await?;
+    let conn = crate::shell::dbus::system().await?;
     let Some(device) = wifi_device(&conn).await? else {
         return Ok(None);
     };
@@ -721,7 +720,7 @@ pub enum Joined {
 }
 
 pub async fn join_wifi(device: OwnedObjectPath, network: AccessPoint) -> zbus::Result<Joined> {
-    let conn = zbus::Connection::system().await?;
+    let conn = crate::shell::dbus::system().await?;
     let nm = NetworkManagerMethodsProxy::new(&conn).await?;
     if let Some(saved) = &network.saved {
         nm.activate_connection(saved, &device, &network.path).await?;
@@ -737,7 +736,7 @@ pub async fn join_wifi(device: OwnedObjectPath, network: AccessPoint) -> zbus::R
 
 /// Turns a VPN on, from its saved connection, or off, from its active one.
 pub async fn connect_vpn(vpn: Vpn) -> zbus::Result<()> {
-    let conn = zbus::Connection::system().await?;
+    let conn = crate::shell::dbus::system().await?;
     let nm = NetworkManagerMethodsProxy::new(&conn).await?;
     let none = ObjectPath::from_static_str_unchecked("/");
     match &vpn.active {
@@ -747,7 +746,7 @@ pub async fn connect_vpn(vpn: Vpn) -> zbus::Result<()> {
 }
 
 pub async fn set_wifi(enabled: bool) -> zbus::Result<()> {
-    let conn = zbus::Connection::system().await?;
+    let conn = crate::shell::dbus::system().await?;
     NetworkManagerProxy::new(&conn)
         .await?
         .set_wireless_enabled(enabled)
@@ -820,7 +819,7 @@ async fn bluetooth(conn: &zbus::Connection) -> zbus::Result<Bluetooth> {
 }
 
 pub async fn set_bluetooth(adapter: OwnedObjectPath, powered: bool) -> zbus::Result<()> {
-    let conn = zbus::Connection::system().await?;
+    let conn = crate::shell::dbus::system().await?;
     let properties = fdo::PropertiesProxy::builder(&conn)
         .destination("org.bluez")?
         .path(adapter)?
@@ -843,7 +842,7 @@ trait BluezDevice {
 }
 
 pub async fn connect_bluetooth(device: OwnedObjectPath, connect: bool) -> zbus::Result<()> {
-    let conn = zbus::Connection::system().await?;
+    let conn = crate::shell::dbus::system().await?;
     let device = BluezDeviceProxy::builder(&conn).path(device)?.build().await?;
     match connect {
         true => device.connect().await,
@@ -1163,7 +1162,7 @@ trait EconomiaEnergiaDaemon {
 }
 
 pub async fn set_power_profile(profile: String) -> zbus::Result<()> {
-    let conn = zbus::Connection::system().await?;
+    let conn = crate::shell::dbus::system().await?;
     // Prefer our root daemon so offline CPUs (e.g. AMD CCD1) are brought back
     // online atomically before `power-profiles-daemon` touches `scaling_governor`,
     // eliminating `EBUSY` and password prompts completely.
@@ -1210,7 +1209,7 @@ async fn brightness(conn: &zbus::Connection) -> zbus::Result<Option<(i32, i32)>>
 /// at each opening of the Central); so it's asked once in the background,
 /// on the page of displays, and set by the user.
 pub async fn read_brightness() -> Option<(i32, i32)> {
-    let conn = zbus::Connection::session().await.ok()?;
+    let conn = crate::shell::dbus::session().await.ok()?;
     let read = brightness(&conn).await.ok().flatten();
     if let Some((current, max)) = read {
         remember_brightness(current, max);
@@ -1243,7 +1242,7 @@ pub async fn set_brightness(value: i32, max: i32) {
     LATEST
         .send((), value, move |(), value| async move {
             let set = async {
-                let conn = zbus::Connection::session().await?;
+                let conn = crate::shell::dbus::session().await?;
                 SettingsDaemonProxy::new(&conn)
                     .await?
                     .set_display_brightness(value)
@@ -1993,10 +1992,10 @@ pub fn a11y_subscription() -> Subscription<A11y> {
     })
 }
 
-/// The session bus connection inhibitions are tied to: they end with it.
+/// The session bus connection inhibitions are tied to: they end with it (the shell's one, which lives
+/// as long as the process).
 async fn session() -> zbus::Result<zbus::Connection> {
-    static BUS: OnceCell<zbus::Connection> = OnceCell::const_new();
-    BUS.get_or_try_init(zbus::Connection::session).await.cloned()
+    crate::shell::dbus::session().await
 }
 
 #[zbus::proxy(
@@ -2031,7 +2030,13 @@ pub fn tiles() -> Option<Vec<String>> {
         .ok()
 }
 
+/// Saves which tiles show: queued for the settings thread (`settings_io`), never written by the caller.
 pub fn set_tiles(tiles: &[String]) {
+    let tiles = tiles.to_vec();
+    settings_io(move || write_tiles(&tiles));
+}
+
+fn write_tiles(tiles: &[String]) {
     if let Err(err) = Config::new(crate::central::APP_ID, 1).and_then(|c| c.set("tiles", tiles)) {
         tracing::warn!("cannot save tiles: {err}");
     }
@@ -2139,7 +2144,12 @@ pub fn touchpad() -> Option<Touchpad> {
     })
 }
 
+/// Sets the touchpad: queued for the settings thread (`settings_io`), never written by the caller.
 pub fn set_touchpad_mode(mode: Touchpad) {
+    settings_io(move || write_touchpad_mode(mode));
+}
+
+fn write_touchpad_mode(mode: Touchpad) {
     let label = match mode {
         Touchpad::Enabled => "Enabled",
         Touchpad::Disabled => "Disabled",
@@ -2177,7 +2187,12 @@ pub fn dnd_until() -> Option<i64> {
         .filter(|t| *t > 0)
 }
 
+/// Saves when do not disturb ends: queued for the settings thread (`settings_io`).
 pub fn set_dnd_until(until: Option<i64>) {
+    settings_io(move || write_dnd_until(until));
+}
+
+fn write_dnd_until(until: Option<i64>) {
     let result = Config::new(crate::central::APP_ID, 1)
         .and_then(|c| c.set("do_not_disturb_until", until.unwrap_or(0)));
     if let Err(err) = result {
@@ -2190,19 +2205,88 @@ pub fn set_dnd_until(until: Option<i64>) {
 const HOT_EDGE: &str = "io.github.DrakRosmann.CosmicHotEdge";
 const HOT_EDGE_DAEMON: &str = "cosmic-ext-hot-edge-daemon";
 
-/// Whether the extension is installed: its daemon on the PATH, or where
-/// its installers put it.
+/// An answer that costs a look at the disk, kept for the view: the view asks (`Probe::read`) and
+/// never looks. A stale answer is given all the same, and the first asker after it went stale is
+/// told to renew it, outside the UI (stale-while-revalidate); only one renewal runs at a time.
+#[derive(Debug)]
+struct Probe {
+    value: bool,
+    checked: Option<std::time::Instant>,
+    renewing: bool,
+}
+
+impl Probe {
+    const fn new() -> Self {
+        Self { value: false, checked: None, renewing: false }
+    }
+
+    /// The answer held, and whether the caller must now start a renewal: yes when none was ever made
+    /// or the last is older than `max_age`, and none is running.
+    fn read(&mut self, now: std::time::Instant, max_age: Duration) -> (bool, bool) {
+        let stale = self.checked.is_none_or(|at| now.saturating_duration_since(at) > max_age);
+        let renew = stale && !self.renewing;
+        if renew {
+            self.renewing = true;
+        }
+        (self.value, renew)
+    }
+
+    /// A new answer made at `now` (by the renewal, or by whoever already looked at the same things).
+    fn renewed(&mut self, now: std::time::Instant, value: bool) {
+        self.value = value;
+        self.checked = Some(now);
+        self.renewing = false;
+    }
+
+    /// The renewal could not start: the answer stays as it is, and the next asker tries again.
+    fn failed(&mut self) {
+        self.renewing = false;
+    }
+}
+
+/// `probe`'s answer, with the renewal (`scan`, on a thread of its own) started when it asks for one.
+fn probed(
+    probe: &'static std::sync::Mutex<Probe>,
+    max_age: Duration,
+    scan: fn() -> bool,
+) -> bool {
+    let (value, renew) = probe
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .read(std::time::Instant::now(), max_age);
+    if renew {
+        let started = std::thread::Builder::new().name("probe-installed".into()).spawn(move || {
+            let found = scan();
+            probe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .renewed(std::time::Instant::now(), found);
+        });
+        if let Err(err) = started {
+            tracing::warn!("cannot look for what is installed: {err}");
+            probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed();
+        }
+    }
+    value
+}
+
+/// Looks for the extension's daemon on the PATH or where its installers put it.
+fn scan_hot_edge() -> bool {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(str::to_owned)
+        .chain([format!("{home}/.local/bin"), "/usr/bin".to_owned(), "/run/host/usr/bin".to_owned()])
+        .any(|dir| std::path::Path::new(&dir).join(HOT_EDGE_DAEMON).exists())
+}
+
+static HOT_EDGE_PROBE: std::sync::Mutex<Probe> = std::sync::Mutex::new(Probe::new());
+
+/// Whether the extension is installed: its daemon on the PATH, or where its installers put it.
+/// Looked for once, outside the UI (until then, no): safe to ask from a `view`.
 pub fn hot_edge_installed() -> bool {
-    static INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let home = std::env::var("HOME").unwrap_or_default();
-        std::env::var("PATH")
-            .unwrap_or_default()
-            .split(':')
-            .map(str::to_owned)
-            .chain([format!("{home}/.local/bin"), "/usr/bin".to_owned(), "/run/host/usr/bin".to_owned()])
-            .any(|dir| std::path::Path::new(&dir).join(HOT_EDGE_DAEMON).exists())
-    });
-    *INSTALLED
+    probed(&HOT_EDGE_PROBE, Duration::MAX, scan_hot_edge)
 }
 
 /// Whether the edge is on: the extension's default, until set.
@@ -2214,7 +2298,13 @@ pub fn hot_edge() -> bool {
 
 /// The daemon stays running while off and follows the setting; on, it is
 /// started too, in case it isn't (it runs once per session).
+/// Queued for the settings thread (`settings_io`): the setting is written first and the daemon started after,
+/// in the same job.
 pub fn set_hot_edge(enabled: bool) {
+    settings_io(move || write_hot_edge(enabled));
+}
+
+fn write_hot_edge(enabled: bool) {
     if let Err(err) = Config::new(HOT_EDGE, 1).and_then(|c| c.set("enabled", enabled)) {
         tracing::warn!("cannot set the hot edge: {err}");
     }
@@ -2308,24 +2398,38 @@ fn read_camera_hw_switch() -> Option<bool> {
     None
 }
 
+/// What a look at the disk finds: Iriun installed, any V4L2 camera present, or a hardware camera
+/// privacy switch.
+fn scan_camera() -> bool {
+    iriun_installed() || !read_video_devices().is_empty() || read_camera_hw_switch().is_some()
+}
+
+/// How old the camera answer may be before a renewal is asked.
+const CAMERA_PROBE_MAX_AGE: Duration = Duration::from_secs(10);
+
+static CAMERA_PROBE: std::sync::Mutex<Probe> = std::sync::Mutex::new(Probe::new());
+
 /// Whether camera management is available: Iriun installed, any V4L2 camera
 /// present, or a hardware camera privacy switch detected (e.g. Lenovo Yoga 7i).
+/// What was last found, never a look at the disk: safe to ask from a `view`. The answer older than
+/// 10 s is renewed outside the UI, and `camera()` (the host's 4 s poll) sends in what it just read.
 pub fn camera_installed() -> bool {
-    use std::{sync::Mutex, time::{Duration, Instant}};
-    static CHECKED: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    let Ok(mut checked) = CHECKED.lock() else {
-        return false;
-    };
-    match *checked {
-        Some((at, installed)) if at.elapsed() < Duration::from_secs(10) => installed,
-        _ => {
-            let installed = iriun_installed()
-                || !read_video_devices().is_empty()
-                || read_camera_hw_switch().is_some();
-            *checked = Some((Instant::now(), installed));
-            installed
-        }
-    }
+    probed(&CAMERA_PROBE, CAMERA_PROBE_MAX_AGE, scan_camera)
+}
+
+/// What `camera()` found, for `camera_installed`: it looked at the same things already.
+fn camera_seen(installed: bool) {
+    CAMERA_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .renewed(std::time::Instant::now(), installed);
+}
+
+/// Has both answers looked for, off the UI's thread, at start-up (each is looked for on first ask
+/// anyway). Returns at once.
+pub(crate) fn warm_installed() {
+    camera_installed();
+    hot_edge_installed();
 }
 
 /// How the service is, as it last wrote it down.
@@ -2429,6 +2533,7 @@ pub async fn camera() -> Camera {
     let devices = read_video_devices();
     let hw_switch = read_camera_hw_switch();
     let has_iriun = iriun_installed();
+    camera_seen(has_iriun || !devices.is_empty() || hw_switch.is_some());
     if !has_iriun {
         return Camera {
             iriun_installed: false,
@@ -2569,17 +2674,398 @@ impl Setting {
             .unwrap_or(false)
     }
 
+    /// Saves the setting: queued for the settings thread (`settings_io`), never written by the caller.
     pub fn set(&self, value: bool) {
-        if let Err(err) =
-            Config::new(self.config, self.version).and_then(|c| c.set(self.key, value))
-        {
-            tracing::warn!("cannot set {}: {err}", self.key);
+        let (config, version, key) = (self.config, self.version, self.key);
+        settings_io(move || write_setting(config, version, key, value));
+    }
+}
+
+fn write_setting(config: &'static str, version: u64, key: &'static str, value: bool) {
+    if let Err(err) = Config::new(config, version).and_then(|c| c.set(key, value)) {
+        tracing::warn!("cannot set {key}: {err}");
+    }
+}
+
+type IoJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// A queue of jobs run one after the other, in the order they came, by one thread of its own: what the UI
+/// may not do (open a config, write a file) is handed to it and the UI goes on. A job that panics is
+/// logged and the ones after it still run.
+pub struct IoQueue {
+    sender: std::sync::mpsc::Sender<IoJob>,
+}
+
+impl IoQueue {
+    /// The queue and its thread; None (logged) when the thread cannot start.
+    pub fn start(name: &str) -> Option<IoQueue> {
+        let (sender, receiver) = std::sync::mpsc::channel::<IoJob>();
+        let name_for_log = name.to_owned();
+        let started = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            // A panic is caught per job below; the process hook must not end the process for it.
+            crate::shell::supervisor::mark_supervised();
+            for job in receiver {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    tracing::warn!("a job of {name_for_log} panicked; the next ones still run");
+                }
+            }
+        });
+        match started {
+            Ok(_) => Some(IoQueue { sender }),
+            Err(err) => {
+                tracing::warn!("cannot start the thread {name}: {err}");
+                None
+            }
+        }
+    }
+
+    /// Queues `job`; a queue whose thread is gone logs and drops it, it never runs on the caller.
+    pub fn run(&self, job: impl FnOnce() + Send + 'static) {
+        if self.sender.send(Box::new(job)).is_err() {
+            tracing::warn!("the settings thread is gone; a job was dropped");
+        }
+    }
+
+    /// Queues `job` and answers with what it made, once the jobs before it have run; None when the job
+    /// panicked or the queue is gone.
+    pub fn call<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = Option<T>> {
+        let (answer, wait) = futures::channel::oneshot::channel();
+        self.run(move || {
+            let _ = answer.send(job());
+        });
+        async move { wait.await.ok() }
+    }
+}
+
+/// The one queue for every write to the user's settings (a single thread keeps two writes of the same
+/// key in the order they were made, and a read through it sees the writes before it).
+static SETTINGS_IO: std::sync::OnceLock<Option<IoQueue>> = std::sync::OnceLock::new();
+
+fn settings_queue() -> Option<&'static IoQueue> {
+    SETTINGS_IO.get_or_init(|| IoQueue::start("settings-io")).as_ref()
+}
+
+/// Hands `job` to the settings thread (started on the first call). No thread: logged, not run here.
+pub fn settings_io(job: impl FnOnce() + Send + 'static) {
+    match settings_queue() {
+        Some(queue) => queue.run(job),
+        None => tracing::warn!("no settings thread; a job was dropped"),
+    }
+}
+
+/// `IoQueue::call` on the settings queue: a read that comes after the writes already queued.
+pub fn settings_io_call<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = Option<T>> {
+    match settings_queue() {
+        Some(queue) => futures::future::Either::Left(queue.call(job)),
+        None => {
+            tracing::warn!("no settings thread; a read was dropped");
+            futures::future::Either::Right(std::future::ready(None))
         }
     }
 }
 
+/// Puts `text` on the clipboard through `wl-copy`, in a scope of its own: the text goes by stdin (never
+/// as an argument: systemd-run puts a scope's argv in the journal), stdin is closed and the child handed
+/// to the reaper. Blocks only to start the process and write; call it off the UI (a `spawn_blocking`).
+pub fn copy_text_blocking(text: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let argv = crate::shared::spawn::scoped_argv("wl-copy", &[]);
+    let spawned = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_clear()
+        .envs(crate::shared::spawn::launch_env(&[]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match spawned {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(err) = stdin.write_all(text.as_bytes()) {
+                    tracing::warn!("cannot hand the text to wl-copy: {err}");
+                }
+                // Dropped here: wl-copy reads until the end of its input.
+                drop(stdin);
+            }
+            crate::shared::spawn::reap(child);
+        }
+        Err(err) => tracing::warn!("cannot start wl-copy: {err}"),
+    }
+}
+
+/// Where the symbolic icons the COSMIC theme lacks come from (see `tiles::icon`): the file names
+/// of the Cosmic and Adwaita themes, read once at start off the UI thread and consulted in memory,
+/// so a panel's first mounting scans no folder.
+pub(crate) struct SymbolIndex {
+    cosmic: std::collections::HashSet<String>,
+    adwaita: HashMap<String, std::path::PathBuf>,
+}
+
+/// The system's icons, and in a Flatpak sandbox where it shows them.
+fn symbol_roots() -> Vec<std::path::PathBuf> {
+    ["/usr/share/icons", "/run/host/share/icons", "/app/share/icons"]
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
+static SYMBOLS: std::sync::OnceLock<SymbolIndex> = std::sync::OnceLock::new();
+
+/// Every `<name>.svg` of a theme's `scalable` and `symbolic` folders, by name: the first root, kind
+/// and folder to have a name keeps it, as looking for it one by one did.
+fn scan_theme(roots: &[std::path::PathBuf], theme: &str) -> HashMap<String, std::path::PathBuf> {
+    let mut found = HashMap::new();
+    for root in roots {
+        for kind in ["scalable", "symbolic"] {
+            let Ok(contexts) = std::fs::read_dir(root.join(theme).join(kind)) else {
+                continue;
+            };
+            for context in contexts.flatten() {
+                let Ok(files) = std::fs::read_dir(context.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let path = file.path();
+                    if path.extension().is_some_and(|ext| ext == "svg")
+                        && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+                    {
+                        found.entry(name.to_owned()).or_insert(path);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Reads the themes' file names (blocking: run it off the UI thread), once.
+pub(crate) fn build_symbol_index() {
+    SYMBOLS.get_or_init(|| {
+        let roots = symbol_roots();
+        SymbolIndex {
+            cosmic: scan_theme(&roots, "Cosmic").into_keys().collect(),
+            adwaita: scan_theme(&roots, "Adwaita"),
+        }
+    });
+}
+
+/// The Adwaita file to draw a symbolic icon the Cosmic theme lacks, or none to ask the theme by
+/// name. Answered from the index, in memory. While the index is not built the answer is none
+/// (the theme by name) and the building starts, once, off the calling thread: this is called in
+/// `view`, where no folder is read.
+pub(crate) fn symbol_file(name: &str) -> Option<std::path::PathBuf> {
+    symbol_or_request(index_answer(name), request_symbol_index)
+}
+
+fn index_answer(name: &str) -> Option<Option<std::path::PathBuf>> {
+    let index = SYMBOLS.get()?;
+    Some(if index.cosmic.contains(name) { None } else { index.adwaita.get(name).cloned() })
+}
+
+/// The index's answer if it has one; else none, and `request` is called to have it built.
+fn symbol_or_request(
+    index: Option<Option<std::path::PathBuf>>,
+    request: impl FnOnce(),
+) -> Option<std::path::PathBuf> {
+    match index {
+        Some(answer) => answer,
+        None => {
+            request();
+            None
+        }
+    }
+}
+
+/// Has the building been started by a `view` that found no index.
+static SYMBOLS_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts building the index on a thread of its own, the first time only. An app that starts it
+/// itself (`App::warm_up`, or its init) never needs this: it is for a process that does not.
+fn request_symbol_index() {
+    if SYMBOLS_REQUESTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let started = std::thread::Builder::new().name("symbol-index".into()).spawn(build_symbol_index);
+    if let Err(err) = started {
+        tracing::warn!("cannot read the icon folders: {err}");
+    }
+}
+
+/// What the index replaced: looks for the name in the folders, one by one. Only the tests ask
+/// it, to see that the index gives what it gave.
+#[cfg(test)]
+fn scan_symbol(name: &str) -> Option<std::path::PathBuf> {
+    let find = |theme: &str| {
+        symbol_roots().iter().map(|root| root.join(theme)).find_map(|dir| {
+            ["scalable", "symbolic"].iter().find_map(|kind| {
+                std::fs::read_dir(dir.join(kind)).ok()?.flatten().find_map(|context| {
+                    let file = context.path().join(format!("{name}.svg"));
+                    file.exists().then_some(file)
+                })
+            })
+        })
+    };
+    find("Cosmic").map_or_else(|| find("Adwaita"), |_| None)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::IoQueue;
+    use std::sync::{Arc, Mutex};
+
+    /// What a queue of its own ran: (job number, thread it ran on).
+    type Ran = Arc<Mutex<Vec<(u32, std::thread::ThreadId)>>>;
+
+    fn recording(queue: &IoQueue, ran: &Ran, number: u32) {
+        let ran = Arc::clone(ran);
+        queue.run(move || ran.lock().unwrap().push((number, std::thread::current().id())));
+    }
+
+    /// Waits until every job queued before the call has run (the queue is FIFO).
+    fn drained(queue: &IoQueue) {
+        let (done, wait) = std::sync::mpsc::channel();
+        queue.run(move || {
+            let _ = done.send(());
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(5)).expect("the queue stopped answering");
+    }
+
+    #[test]
+    fn the_settings_queue_runs_the_jobs_in_the_order_they_came() {
+        let queue = IoQueue::start("settings-io-test-order").expect("the queue's thread starts");
+        let ran: Ran = Ran::default();
+        for number in 0..50 {
+            recording(&queue, &ran, number);
+        }
+        drained(&queue);
+        let order: Vec<u32> = ran.lock().unwrap().iter().map(|(n, _)| *n).collect();
+        assert_eq!(order, (0..50).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn the_settings_queue_runs_the_jobs_off_the_calling_thread() {
+        let queue = IoQueue::start("settings-io-test-thread").expect("the queue's thread starts");
+        let ran: Ran = Ran::default();
+        recording(&queue, &ran, 1);
+        recording(&queue, &ran, 2);
+        drained(&queue);
+        let ran = ran.lock().unwrap();
+        assert_eq!(ran.len(), 2);
+        assert_ne!(ran[0].1, std::thread::current().id(), "the job ran on the caller");
+        assert_eq!(ran[0].1, ran[1].1, "one thread serves the queue");
+    }
+
+    #[test]
+    fn a_job_that_panics_does_not_stop_the_ones_after_it() {
+        let queue = IoQueue::start("settings-io-test-panic").expect("the queue's thread starts");
+        let ran: Ran = Ran::default();
+        recording(&queue, &ran, 1);
+        queue.run(|| panic!("a job that fails"));
+        recording(&queue, &ran, 2);
+        drained(&queue);
+        let order: Vec<u32> = ran.lock().unwrap().iter().map(|(n, _)| *n).collect();
+        assert_eq!(order, [1, 2]);
+    }
+
+    #[test]
+    fn a_call_gives_back_what_the_job_made_after_the_jobs_before_it() {
+        let queue = IoQueue::start("settings-io-test-call").expect("the queue's thread starts");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let first = Arc::clone(&seen);
+        queue.run(move || first.lock().unwrap().push("write"));
+        let second = Arc::clone(&seen);
+        let answer = queue.call(move || {
+            second.lock().unwrap().push("read");
+            7
+        });
+        let value = futures::executor::block_on(answer);
+        assert_eq!(value, Some(7));
+        assert_eq!(*seen.lock().unwrap(), ["write", "read"]);
+    }
+
+    /// A fake icon root: `root/<theme>/<kind>/<context>/<name>`, empty files.
+    fn touch(root: &Path, theme: &str, kind: &str, context: &str, file: &str) {
+        let dir = root.join(theme).join(kind).join(context);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file), b"<svg/>").unwrap();
+    }
+
+    #[test]
+    fn the_scan_reads_both_kinds_and_the_first_root_keeps_a_name() {
+        let base = std::env::temp_dir().join(format!("cosmic-taskbar-symbols-{}", std::process::id()));
+        let (one, two) = (base.join("one"), base.join("two"));
+        touch(&one, "Adwaita", "symbolic", "status", "a-symbolic.svg");
+        touch(&one, "Adwaita", "scalable", "devices", "b-symbolic.svg");
+        touch(&one, "Adwaita", "symbolic", "status", "note.txt");
+        touch(&two, "Adwaita", "symbolic", "status", "a-symbolic.svg");
+        touch(&two, "Adwaita", "symbolic", "apps", "com.example.App-symbolic.svg");
+        touch(&two, "Cosmic", "scalable", "apps", "only-cosmic.svg");
+
+        let found = super::scan_theme(&[one.clone(), two.clone()], "Adwaita");
+        let mut names: Vec<&str> = found.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a-symbolic", "b-symbolic", "com.example.App-symbolic"]);
+        assert_eq!(found["a-symbolic"], one.join("Adwaita/symbolic/status/a-symbolic.svg"));
+        assert_eq!(found["com.example.App-symbolic"], two.join("Adwaita/symbolic/apps/com.example.App-symbolic.svg"));
+        // Another theme's names are not this one's; a theme or a root that is not there is empty.
+        assert!(!found.contains_key("only-cosmic"));
+        assert!(super::scan_theme(&[base.join("missing")], "Adwaita").is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    // Called in `view`: with no index the answer is the theme by name and the building is asked
+    // for; nothing is scanned (the stub below was the RED: it never asked).
+    #[test]
+    fn without_the_index_nothing_is_scanned_the_theme_answers_and_the_building_is_asked_for() {
+        let path = PathBuf::from("/icons/a-symbolic.svg");
+        let asked = std::cell::Cell::new(0);
+        assert_eq!(super::symbol_or_request(None, || asked.set(asked.get() + 1)), None);
+        assert_eq!(asked.get(), 1);
+        // With the index: its answer, and no request, whatever it says.
+        let never = || panic!("the index had the answer");
+        assert_eq!(super::symbol_or_request(Some(Some(path.clone())), never), Some(path));
+        assert_eq!(super::symbol_or_request(Some(None), never), None);
+    }
+
+    /// MEASURE and equivalence: what the panels' tiles used to scan on the UI thread at their
+    /// first mounting, against the index built once off it. Reads only the system's icon folders.
+    #[test]
+    fn the_index_gives_what_the_scan_by_name_gave() {
+        use crate::central::tiles::Tile;
+        let names: Vec<&str> = Tile::ALL
+            .into_iter()
+            .map(Tile::icon)
+            .chain(["audio-volume-high-symbolic", "network-transmit-receive-symbolic", "mark-location-symbolic"])
+            .collect();
+        let t = std::time::Instant::now();
+        let scanned: Vec<Option<PathBuf>> = names.iter().map(|name| super::scan_symbol(name)).collect();
+        println!(
+            "MEASURE symbols before: {} names scanned on the UI thread at the first mounting: {:.1} ms",
+            names.len(),
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        let t = std::time::Instant::now();
+        super::build_symbol_index();
+        println!("MEASURE symbols after: the index built once, off the UI thread: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let t = std::time::Instant::now();
+        let indexed: Vec<Option<Option<PathBuf>>> = names.iter().map(|name| super::index_answer(name)).collect();
+        println!("MEASURE symbols after: the same names answered at the first mounting: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0);
+        for ((name, scan), index) in names.iter().zip(&scanned).zip(&indexed) {
+            let index = index.as_ref().expect("the index is built");
+            // The same file, or the same file name where a folder holds it twice.
+            assert_eq!(
+                scan.as_deref().and_then(Path::file_name),
+                index.as_deref().and_then(Path::file_name),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn brightness_is_read_back_and_nonsense_is_left_out() {
         assert_eq!(super::parse_brightness("40 100\n"), Some((40, 100)));
@@ -2758,5 +3244,51 @@ output "HDMI-A-1" enabled=#false {
         assert_eq!(parse_camera_status(b"[1, 2]"), None);
         assert_eq!(parse_camera_status(br#"{"pc_iriun": "yes"}"#), None);
         assert_eq!(parse_camera_status(&[0xff, 0xfe]), None);
+    }
+
+    const MAX_AGE: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_probe_never_made_answers_no_and_asks_for_one_renewal() {
+        let now = std::time::Instant::now();
+        let mut probe = Probe::new();
+        assert_eq!(probe.read(now, MAX_AGE), (false, true));
+        // Renewing now: asking again does not start a second one.
+        assert_eq!(probe.read(now, MAX_AGE), (false, false));
+    }
+
+    #[test]
+    fn a_fresh_answer_is_given_without_renewing() {
+        let now = std::time::Instant::now();
+        let mut probe = Probe::new();
+        probe.read(now, MAX_AGE);
+        probe.renewed(now, true);
+        assert_eq!(probe.read(now + Duration::from_secs(9), MAX_AGE), (true, false));
+    }
+
+    #[test]
+    fn a_stale_answer_is_still_given_and_one_renewal_is_asked() {
+        let now = std::time::Instant::now();
+        let mut probe = Probe::new();
+        probe.read(now, MAX_AGE);
+        probe.renewed(now, true);
+        let later = now + Duration::from_secs(11);
+        // The value held comes at once; only the first asker is told to renew.
+        assert_eq!(probe.read(later, MAX_AGE), (true, true));
+        assert_eq!(probe.read(later, MAX_AGE), (true, false));
+        assert_eq!(probe.read(later + Duration::from_secs(30), MAX_AGE), (true, false));
+        // Renewed (the value changed): the new one, fresh again, until it ages.
+        probe.renewed(later + Duration::from_secs(31), false);
+        assert_eq!(probe.read(later + Duration::from_secs(32), MAX_AGE), (false, false));
+        assert_eq!(probe.read(later + Duration::from_secs(42), MAX_AGE), (false, true));
+    }
+
+    #[test]
+    fn a_value_sent_in_by_the_camera_poll_counts_as_a_renewal() {
+        let now = std::time::Instant::now();
+        let mut probe = Probe::new();
+        probe.read(now, MAX_AGE); // asks, renewing
+        probe.renewed(now + Duration::from_secs(1), true); // the poll answered first
+        assert_eq!(probe.read(now + Duration::from_secs(5), MAX_AGE), (true, false));
     }
 }

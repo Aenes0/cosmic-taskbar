@@ -2,6 +2,7 @@
 
 use super::*;
 use super::preview::{self, CARD_H, CARD_W, GAP, PAD};
+use crate::shared::design::components as design;
 
 /// Room left around a window's picture inside its cell of the grid.
 const CELL_INSET: f32 = 4.0;
@@ -34,7 +35,6 @@ impl StartMenu {
         key: &str,
         anchor: iced::Rectangle,
         bounds: iced::Rectangle,
-        p: Palette,
     ) -> Option<Element<'_, Message>> {
         let group = self.group_of(key).filter(|g| !g.windows.is_empty())?;
         let windows: Vec<&Window> = group.windows.iter().filter_map(|&i| self.windows.get(i)).collect();
@@ -62,18 +62,7 @@ impl StartMenu {
         let card = widget::container(body)
             .width(Length::Fixed(rect.width))
             .height(Length::Fixed(rect.height))
-            .class(theme::Container::custom(move |_| widget::container::Style {
-                background: Some(Background::Color(p.popup)),
-                text_color: Some(p.text),
-                icon_color: Some(p.text),
-                border: iced::Border { radius: 8.0.into(), width: 1.0, color: p.border },
-                shadow: iced::Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
-                    offset: iced::Vector::new(0.0, 4.0),
-                    blur_radius: 16.0,
-                },
-                ..Default::default()
-            }));
+            .class(design::surface_box(design::Box::Popup));
         // Presses on the card must not reach the backdrop, which would hide the menu.
         let card = widget::mouse_area(card)
             .on_press(Message::Nothing)
@@ -89,7 +78,7 @@ impl StartMenu {
         let (max_w, max_h) = picture_box(CARD_W, CARD_H);
         let card = shared_card::card(shared_card::CardParams {
             // No picture (minimized, or not taken yet): the app's icon, big.
-            picture: self.thumbs.get(&id).cloned(),
+            picture: Self::thumb_of(&id),
             app_icon: self.window_icon(window),
             title: card_title(&window.title).to_string(),
             hovered: hot,

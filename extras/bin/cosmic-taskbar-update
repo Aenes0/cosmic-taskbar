@@ -134,10 +134,7 @@ if ! nice -n 15 ionice -c 3 ./install.sh; then
     exit 1
 fi
 
-if command -v reiniciar-painel >/dev/null 2>&1; then
-    reiniciar-painel >/dev/null 2>&1 || true
-fi
-
+# install.sh restarts the panel itself, and only when the shell's protocol changed.
 EXTRA=""
 if [ "$CFG_CHANGED" -eq 1 ]; then
     EXTRA=" • Ha novidades de config visual (rode ./scripts/sync-config.sh apply se quiser aplicar)."

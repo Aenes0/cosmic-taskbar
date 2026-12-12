@@ -17,6 +17,7 @@ pub(crate) mod weather;
 
 use std::{
     collections::{HashMap, VecDeque},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -35,7 +36,11 @@ use config::{BarItem, BarMode, CardMode, Panel, ProcSort, Settings};
 use widget::segmented_button::{Entity, SingleSelectModel};
 use sample::{Info, Reading};
 
-use crate::central::panels::{place::Which, service::panel_output};
+use crate::shell::{
+    client::{self, ClientEvent, ClientHandle},
+    feed::sensors,
+    proto::{AppletCmd, Client, Hello, PROTO_VERSION, PanelAction, PanelWhich, ShellEvent, Topic},
+};
 
 pub const APP_ID: &str = "io.github.Aenes0.CosmicCentral.Monitor";
 
@@ -65,14 +70,18 @@ enum Look {
 /// With the popup closed, how often the counting applet asks for the GPU's
 /// energy counter; it counts all since, so nothing is lost between.
 pub(crate) const GPU_ENERGY_EVERY: Duration = Duration::from_secs(60);
-/// How often the panels' host reads the GPU for the bar's applets: as often
-/// as they read, with the popup closed.
-pub(crate) const SHARE_GPU_EVERY: Duration = Duration::from_secs(5);
+/// An applet on the bar that hears nothing of the sensors for this long (the shell is away or
+/// stuck) shows no numbers, not old ones. Never under 15 s, nor under three readings of the bar's.
+const FEED_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The GPU alone, read and left for the bar's applets (the host's part).
-pub(crate) fn share_gpu(energy: bool) {
-    sample::share_gpu(energy);
+/// How long without a reading before the applet's numbers go.
+fn feed_timeout(poll_secs: u64) -> Duration {
+    FEED_TIMEOUT.max(Duration::from_secs(3 * poll_secs.clamp(1, 30)))
 }
+/// How often the hosted monitor looks for the shell's reading it asked for as it opens, and for
+/// how long.
+const FRESH_LOOK: Duration = Duration::from_millis(40);
+const FRESH_LIMIT: Duration = Duration::from_secs(3);
 /// How often the weather is looked at: a file's date, mostly.
 const WEATHER_TICK: Duration = Duration::from_secs(60);
 /// After a failed reading, how long until the next try.
@@ -80,11 +89,16 @@ const WEATHER_RETRY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug)]
 pub enum Message {
-    /// Time to read again.
+    /// Time to look at the settings and at what the shell read.
     Tick,
+    /// A reading of the sensors, from the shell.
     Reading(Box<Reading>),
-    /// The reading took too long, or failed: the next tick tries again.
-    ReadGivenUp,
+    /// The hosted panel's wait is over: take the shell's newest reading, if it is new.
+    Fresh,
+    /// The shell's connection: its handle, and the sensors' feed.
+    Shell(ClientEvent),
+    /// The panel to open on this page (the preview's, a while after starting).
+    OpenPanel(String),
     /// The hover's label on the bar: its popup made and taken away.
     Surface(cosmic::surface::Action<Message>),
     TogglePopup,
@@ -243,15 +257,24 @@ pub struct Monitor {
     popup: Option<window::Id>,
     editing: bool,
     pub(crate) settings: Settings,
-    /// The settings' date as last read (see `config::modified`).
-    settings_seen: Option<std::time::SystemTime>,
+    /// The settings changed on disk (the watch said so) and are not read yet: a reading waits
+    /// for the edit page to close, and the watch is not running while the hosted panel is closed.
+    settings_stale: bool,
+    /// The revision of the shell's settings (`sensors::settings`) last adopted; 0 for none yet.
+    settings_rev: u64,
     pub(crate) info: Info,
     pub(crate) now: Option<Reading>,
     pub(crate) rates: Rates,
     pub(crate) history: History,
     pub(crate) meter: energy::Meter,
-    /// While a reading is on its way, no other is asked for.
-    reading: bool,
+    /// Who this applet is, for the shell's `Hello`; none when hosted (it is the shell's own).
+    hello: Option<Hello>,
+    /// The shell connection's handle, once it is up (an applet on the bar).
+    shell: Option<ClientHandle>,
+    /// When the shell's feed last brought a reading (an applet on the bar).
+    fed_at: Option<Instant>,
+    /// The shell's reading last taken (hosted): a reading is taken once.
+    taken: Option<Arc<Reading>>,
     /// Last sampling instant per component, for fine-grained intervals.
     timers: ComponentTimers,
     /// Total CPU ticks when processes were last sampled.
@@ -323,87 +346,103 @@ impl Monitor {
             .map_or(MAX_HEIGHT, |height| (height as f32 - SCREEN_MARGIN).max(480.0))
     }
 
-    /// Whether processes are read: while their card is visible (Full, Compact,
-    /// or Minimal for the inline top-process summary).
-    fn wants_processes(&self) -> bool {
-        self.popup.is_some()
-            && !self.editing
-            && self.settings.card_mode(Panel::Processes) != CardMode::Hidden
+    /// Whether the settings must be read now: they changed on disk (see `Message::SettingsChanged`)
+    /// and the edit page is not open (it would lose what is being typed). Taking it clears it.
+    fn take_settings_change(&mut self) -> bool {
+        if self.editing || !self.settings_stale {
+            return false;
+        }
+        self.settings_stale = false;
+        true
     }
 
-    /// Reloads Monitor settings whenever another process (the hosted panel or
-    /// the Control Panel) modifies them on disk.
+    /// Reloads Monitor settings after another process (the hosted panel or the Control Panel)
+    /// modified them on disk: the `Config::watch` says so (`monitor_settings_subscription`), and
+    /// nothing here looks at the disk to find out.
     fn settings_tick(&mut self) {
-        if self.editing {
+        if !self.take_settings_change() {
             return;
         }
-        let seen = config::modified();
-        if seen.is_some() && seen != self.settings_seen {
-            self.settings_seen = seen;
-            self.settings = Settings::load();
-            self.bar_models = bar_models(&self.settings);
-            self.thermometer_model = thermometer_model(&self.settings);
-            if !self.energy_settings {
-                self.tariff_input = self.settings.tariff.map(|t| decimal(t, 2)).unwrap_or_default();
-                self.rest_input = if self.settings.rest_watts > 0.0 {
-                    decimal(self.settings.rest_watts, 0)
-                } else {
-                    String::new()
-                };
-            }
+        self.apply_settings(Settings::load());
+    }
+
+    /// The hosted monitor's way to the settings: the shell's sensors service reads them off the UI
+    /// (it looks at the disk for another process' saves) and offers them with a revision; a new one
+    /// is taken as it comes, the edit page open or not waiting for its close. Reads nothing.
+    fn adopt_settings(&mut self, offered: Option<(u64, Arc<Settings>)>) {
+        let Some((rev, settings)) = offered else {
+            return;
+        };
+        if self.editing || rev == self.settings_rev {
+            return;
+        }
+        self.settings_rev = rev;
+        self.apply_settings(Settings::clone(&settings));
+    }
+
+    /// Puts `settings` in use: the bar's and the thermometer's choices, and the energy page's
+    /// inputs when it is not being typed in.
+    fn apply_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+        self.bar_models = bar_models(&self.settings);
+        self.thermometer_model = thermometer_model(&self.settings);
+        if !self.energy_settings {
+            self.tariff_input = self.settings.tariff.map(|t| decimal(t, 2)).unwrap_or_default();
+            self.rest_input = if self.settings.rest_watts > 0.0 {
+                decimal(self.settings.rest_watts, 0)
+            } else {
+                String::new()
+            };
         }
     }
 
-    fn read(&mut self) -> app::Task<Message> {
-        if self.reading {
-            return Task::none();
-        }
-        let full = self.popup.is_some();
-        let want_procs = self.wants_processes();
-        let now = Instant::now();
-        let (mut cpu, mut gpu_sample, mut ram, mut disk, mut net, mut procs) =
-            self.timers.due(now, &self.settings, full, want_procs);
-        if self.now.is_none() {
-            cpu = true;
-            gpu_sample = true;
-            ram = true;
-            disk = full;
-            net = true;
-            procs = want_procs;
-        }
-        let gpu_energy = self.meter.counts()
-            && (full || self.gpu_energy.is_none_or(|(_, at)| at.elapsed() >= GPU_ENERGY_EVERY));
-        if gpu_energy && !full {
-            gpu_sample = true;
-        }
-        if !cpu && !gpu_sample && !ram && !disk && !net && !procs {
-            return Task::none();
-        }
-        self.reading = true;
-        let depth = sample::Depth {
-            full,
-            cpu,
-            gpu_sample,
-            ram,
-            disk,
-            net,
-            procs,
-            gpu_energy: gpu_energy && gpu_sample,
-            gpu: if self.hosted { sample::GpuSource::Publish } else { sample::GpuSource::Shared },
+    /// The shell's newest reading, if this one has not taken it yet (the hosted monitor: the shell
+    /// that hosts it keeps the one reading in this very process).
+    fn take_latest(&mut self) {
+        let Some(latest) = sensors::latest() else {
+            return;
         };
+        if self.taken.as_ref().is_some_and(|taken| Arc::ptr_eq(taken, &latest)) {
+            return;
+        }
+        self.taken = Some(latest.clone());
+        self.take(Reading::clone(&latest));
+    }
+
+    /// Waits (off the UI's thread, without reading anything) for the shell's first reading after
+    /// `after`, so a panel just opened shows its numbers as they come, not at the next tick.
+    fn await_fresh(after: Option<Arc<Reading>>) -> app::Task<Message> {
         Task::future(async move {
-            // Off the UI's thread at idle priority, and given up if it hangs
-            // (a driver, /proc); without the processes if reading them failed.
-            use crate::central::slow::{Slow, blocking};
-            let reading = match blocking(Slow::Sample, move || sample::reading(depth)).await {
-                Some(reading) => Some(reading),
-                None => blocking(Slow::Sample, move || sample::reading(sample::Depth { procs: false, ..depth })).await,
-            };
-            match reading {
-                Some(reading) => cosmic::action::app(Message::Reading(Box::new(reading))),
-                None => cosmic::action::app(Message::ReadGivenUp),
+            let deadline = Instant::now() + FRESH_LIMIT;
+            loop {
+                let latest = sensors::latest();
+                let fresh = match (&latest, &after) {
+                    (Some(latest), Some(after)) => !Arc::ptr_eq(latest, after),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if fresh || Instant::now() >= deadline {
+                    return cosmic::action::app(Message::Fresh);
+                }
+                tokio::time::sleep(FRESH_LOOK).await;
             }
         })
+    }
+
+    /// The processes were changed here (one ended, their card turned on): the shell's sensors read
+    /// them now, not at their next turn. Only the hosted panel shows them.
+    fn refresh_processes(&self) {
+        if self.hosted {
+            sensors::refresh_processes();
+        }
+    }
+
+    /// An applet on the bar asks the shell to do something with the panel.
+    fn ask_shell(&self, action: PanelAction) {
+        match &self.shell {
+            Some(shell) => shell.send(AppletCmd::Panel { which: PanelWhich::Monitor, action }),
+            None => tracing::warn!("the shell is not connected yet: the monitor panel's request is dropped"),
+        }
     }
 
     /// Watts now: the CPU's and the GPU's, measured, and the rest, guessed.
@@ -704,9 +743,17 @@ impl Monitor {
         }
     }
 
+    /// The panel no longer shows: the shell's sensors go back to the bar's pace.
+    fn panel_closed(&self) {
+        if self.hosted {
+            sensors::set_panel_open(false);
+        }
+    }
+
     fn close_popup(&mut self) -> app::Task<Message> {
         self.editing = false;
         self.asking_end = None;
+        self.panel_closed();
         match self.popup.take() {
             Some(id) => destroy_layer_surface(id),
             None => Task::none(),
@@ -719,8 +766,8 @@ impl Monitor {
     pub(crate) fn hosted(core: app::Core) -> Self {
         let (mut monitor, _) = <Self as cosmic::Application>::init(core, ());
         monitor.hosted = true;
-        // What init asked for is not run: nothing on its way.
-        monitor.reading = false;
+        // It is the shell's own: no connection to the shell, and what init asked for is not run.
+        monitor.hello = None;
         monitor.weather_fetching = false;
         monitor.meter.watch_only();
         monitor
@@ -739,13 +786,22 @@ impl Monitor {
             self.screen_height_known = true;
         }
         self.popup = Some(id);
-        self.settings_tick();
+        // The watch ran only while a panel was shown: what changed while none was comes from the
+        // shell's service, which read it off the UI (this reads no disk).
+        self.adopt_settings(sensors::settings());
         self.timers.disk = None;
         self.timers.procs = None;
         let page = page.map_or_else(Task::none, |page| self.turn_to(page));
-        // Fresh numbers, and the processes, at once; the weather, if it's old.
+        // Fresh numbers, and the processes, at once: the shell's sensors wake as the panel opens and
+        // read all (a reading from before, made for the bar, is not taken as the first one).
+        let before = sensors::latest();
+        if self.now.is_none() {
+            self.taken = before.clone();
+        }
+        sensors::set_panel_open(true);
+        // The weather, if it's old.
         let weather = self.weather_tick(false);
-        Task::batch([page, self.read(), weather])
+        Task::batch([page, Self::await_fresh(before), weather])
     }
 
     /// Hides from the host's surface, and has it destroyed.
@@ -862,11 +918,17 @@ impl cosmic::Application for Monitor {
         // See-through, but no blur behind: the theme stays transparent while any
         // kind is set, and only layer surfaces, which there are none of here, blur.
         core.set_auto_blur(cosmic::core::Auto::System.into());
-        let settings_seen = config::modified();
         let settings = Settings::load();
+        let hello = Hello {
+            version: PROTO_VERSION,
+            client: Client::Monitor,
+            output: core.applet.output_name.clone(),
+            pid: std::process::id(),
+            env: client::own_env(),
+        };
         let mut monitor = Self {
             core,
-            settings_seen,
+            hello: Some(hello),
             tariff_input: settings.tariff.map(|t| decimal(t, 2)).unwrap_or_default(),
             rest_input: if settings.rest_watts > 0.0 { decimal(settings.rest_watts, 0) } else { String::new() },
             bar_models: bar_models(&settings),
@@ -889,16 +951,12 @@ impl cosmic::Application for Monitor {
             monitor.place_input = "Curitiba".into();
         }
         let task = match preview {
-            // Shown by the panels' host, on this bar's screen.
-            Some(page) => Task::batch([
-                monitor.read(),
-                Task::future(async move {
-                    tokio::time::sleep(Duration::from_millis(2500)).await;
-                    crate::central::panels::service::open(Which::Monitor, panel_output(), page).await;
-                    cosmic::action::app(Message::None)
-                }),
-            ]),
-            None => monitor.read(),
+            // Shown by the shell's panels, on this bar's screen.
+            Some(page) => Task::future(async move {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                cosmic::action::app(Message::OpenPanel(page))
+            }),
+            None => Task::none(),
         };
         let weather = monitor.weather_tick(false);
         let search = if monitor.place_editing {
@@ -925,22 +983,46 @@ impl cosmic::Application for Monitor {
         match message {
             Message::Tick => {
                 self.settings_tick();
-                return self.read();
+                if self.hosted {
+                    self.adopt_settings(sensors::settings());
+                    self.take_latest();
+                } else if self.now.is_some()
+                    && self.fed_at.is_none_or(|at| at.elapsed() >= feed_timeout(self.settings.poll_secs))
+                {
+                    // Nothing from the shell for a while: no numbers rather than old ones.
+                    self.now = None;
+                    self.rates = Rates::default();
+                    self.timers = ComponentTimers::default();
+                }
             }
             Message::Reading(reading) => {
-                self.reading = false;
+                self.fed_at = Some(Instant::now());
                 self.take(*reading);
             }
-            Message::ReadGivenUp => self.reading = false,
+            Message::Fresh => self.take_latest(),
+            Message::Shell(ClientEvent::Ready(handle)) => {
+                // The shell sends the sensors to who subscribes (again after a reconnect: the
+                // connection resends it).
+                handle.send(AppletCmd::Subscribe(vec![Topic::Sensors]));
+                self.shell = Some(handle);
+            }
+            Message::Shell(ClientEvent::Up | ClientEvent::Down) => {}
+            Message::Shell(ClientEvent::Event(ShellEvent::Feed {
+                topic: Topic::Sensors,
+                body,
+                ..
+            })) => match serde_json::from_value::<Reading>(body) {
+                Ok(reading) => return self.update(Message::Reading(Box::new(reading))),
+                Err(err) => tracing::warn!("a sensors reading from the shell was not understood: {err}"),
+            },
+            Message::Shell(ClientEvent::Event(_)) => {}
+            Message::OpenPanel(page) => self.ask_shell(PanelAction::Open(page)),
             Message::Surface(action) => return cosmic::task::message(cosmic::Action::Surface(action)),
             Message::TogglePopup => {
                 // On the bar, the host shows it; hosted, the host opens it.
                 if !self.hosted {
-                    let toggle = crate::central::panels::service::toggle(Which::Monitor, panel_output());
-                    return Task::future(async move {
-                        toggle.await;
-                        cosmic::action::app(Message::None)
-                    });
+                    self.ask_shell(PanelAction::Toggle);
+                    return Task::none();
                 }
                 if self.popup.is_some() {
                     return self.close_popup();
@@ -956,6 +1038,7 @@ impl cosmic::Application for Monitor {
                 if self.popup == Some(id) {
                     self.closed_at = Some(Instant::now());
                     self.popup = None;
+                    self.panel_closed();
                     self.editing = false;
                     self.asking_end = None;
                 }
@@ -989,20 +1072,20 @@ impl cosmic::Application for Monitor {
                 self.editing = false;
                 self.asking_end = None;
                 self.timers.procs = None;
-                return self.read();
+                self.refresh_processes();
             }
             Message::CycleCardMode(panel) => {
                 let next = self.settings.cycle_card_mode(panel);
                 if panel == Panel::Processes && next != CardMode::Hidden {
                     self.timers.procs = None;
-                    return self.read();
+                    self.refresh_processes();
                 }
             }
             Message::SetCardMode(panel, mode) => {
                 self.settings.set_card_mode(panel, mode);
                 if panel == Panel::Processes && mode != CardMode::Hidden {
                     self.timers.procs = None;
-                    return self.read();
+                    self.refresh_processes();
                 }
             }
             Message::Shift(panel, down) => self.settings.shift(panel, down),
@@ -1048,7 +1131,7 @@ impl cosmic::Application for Monitor {
                     }
                 }
                 self.timers.procs = None;
-                return self.read();
+                self.refresh_processes();
             }
             Message::WeatherTick => return self.weather_tick(false),
             Message::WeatherFetched(fetched, tried) => {
@@ -1097,7 +1180,7 @@ impl cosmic::Application for Monitor {
                 return self.weather_tick(true);
             }
             Message::SettingsChanged => {
-                self.settings_seen = None;
+                self.settings_stale = true;
                 self.settings_tick();
                 return self.weather_tick(false);
             }
@@ -1114,7 +1197,13 @@ impl cosmic::Application for Monitor {
         } else {
             Duration::from_secs(self.settings.poll_secs.clamp(1, 30))
         };
+        // The sensors come from the shell, over its socket: an applet on the bar reads nothing itself.
+        let shell = match &self.hello {
+            Some(hello) if !self.hosted => client::subscription(hello.clone()).map(Message::Shell),
+            _ => Subscription::none(),
+        };
         Subscription::batch([
+            shell,
             iced::time::every(every).map(|_| Message::Tick),
             iced::time::every(WEATHER_TICK).map(|_| Message::WeatherTick),
             monitor_settings_subscription().map(|()| Message::SettingsChanged),
@@ -1448,6 +1537,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_changed_on_disk_are_read_once_and_not_while_editing() {
+        let mut monitor = Monitor::default();
+        // Nothing changed: nothing to read.
+        assert!(!monitor.take_settings_change());
+
+        // Changed while the edit page is open: kept for when it closes, not lost.
+        monitor.settings_stale = true;
+        monitor.editing = true;
+        assert!(!monitor.take_settings_change());
+        assert!(monitor.settings_stale);
+        monitor.editing = false;
+        assert!(monitor.take_settings_change());
+        // Read: not read again until the watch says so.
+        assert!(!monitor.take_settings_change());
+    }
+
+    fn offered(rev: u64, poll_secs: u64) -> Option<(u64, Arc<Settings>)> {
+        Some((rev, Arc::new(Settings { poll_secs, ..Settings::default() })))
+    }
+
+    #[test]
+    fn the_settings_the_shell_offers_are_adopted_when_their_revision_is_new() {
+        let mut monitor = Monitor::default();
+        monitor.adopt_settings(offered(5, 7));
+        assert_eq!((monitor.settings_rev, monitor.settings.poll_secs), (5, 7));
+
+        // The same revision again: not applied again (what the monitor changed since stays).
+        monitor.settings.poll_secs = 9;
+        monitor.adopt_settings(offered(5, 7));
+        assert_eq!(monitor.settings.poll_secs, 9);
+
+        // A newer one, or none at all.
+        monitor.adopt_settings(offered(6, 11));
+        assert_eq!((monitor.settings_rev, monitor.settings.poll_secs), (6, 11));
+        monitor.adopt_settings(None);
+        assert_eq!(monitor.settings.poll_secs, 11);
+    }
+
+    #[test]
+    fn the_settings_the_shell_offers_wait_while_the_edit_page_is_open() {
+        let mut monitor = Monitor::default();
+        monitor.editing = true;
+        monitor.adopt_settings(offered(3, 13));
+        assert_eq!((monitor.settings_rev, monitor.settings.poll_secs), (0, Settings::default().poll_secs));
+        // Closed: the next offer of the same revision is taken (it was never applied).
+        monitor.editing = false;
+        monitor.adopt_settings(offered(3, 13));
+        assert_eq!((monitor.settings_rev, monitor.settings.poll_secs), (3, 13));
+    }
+
+    #[test]
+    fn opening_the_hosted_panel_does_not_read_the_settings_from_disk() {
+        // A value no config on this machine has: a read from disk would put the user's in its place.
+        let mut monitor = hosted_for_test();
+        monitor.settings.poll_secs = 77;
+        let _tasks = monitor.show_hosted(window::Id::unique(), None, Some(1080));
+        sensors::set_panel_open(false);
+        assert_eq!(monitor.settings.poll_secs, 77);
+        assert!(!monitor.settings_stale);
+    }
+
+    #[test]
     fn past_its_limit_the_item_shows_and_the_others_not() {
         let mut monitor = Monitor::default();
         monitor.over_at.insert((BarItem::Cpu, Part::Temp), Instant::now());
@@ -1615,5 +1766,66 @@ mod tests {
         assert_eq!(now.gpu.as_ref().unwrap().usage, 25.0);
         assert_eq!(now.net, (10_000, 5_000));
         assert_eq!(now.route.as_ref().unwrap().0, "eth0");
+    }
+
+    /// A Monitor as the panels' host makes it, with a real reading of this machine and the
+    /// charts' history full, and without reading or writing the user's settings.
+    fn hosted_for_test() -> Monitor {
+        let mut monitor = Monitor { hosted: true, info: sample::info(), ..Monitor::default() };
+        monitor.now = Some(sample::reading(sample::Depth {
+            full: true,
+            cpu: true,
+            gpu_sample: false,
+            ram: true,
+            disk: true,
+            net: true,
+            procs: true,
+            gpu_energy: false,
+        }));
+        for (n, history) in [
+            &mut monitor.history.cpu,
+            &mut monitor.history.gpu,
+            &mut monitor.history.memory,
+            &mut monitor.history.down,
+            &mut monitor.history.up,
+            &mut monitor.history.read,
+            &mut monitor.history.write,
+            &mut monitor.history.power,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            history.extend((0..HISTORY).map(|i| ((i * (n + 3)) % 97) as f32));
+        }
+        monitor
+    }
+
+    /// MEASURE: what the Monitor's first mounting costs on the UI thread (the surface's
+    /// confirmation window is `surfaces::CONFIRM`). Prints the numbers (`--nocapture`).
+    #[test]
+    fn measure_the_first_mount_of_the_monitor() {
+        use crate::central::app::probe;
+        // As the host's start-up does, off the UI thread (here, before the mounting).
+        crate::central::services::build_symbol_index();
+        let mut monitor = hosted_for_test();
+        let id = window::Id::unique();
+        let t = Instant::now();
+        let _tasks = monitor.show_hosted(id, None, Some(1080));
+        println!("MEASURE monitor: show_hosted() on the UI thread {:.1} ms", probe::ms(t));
+        sensors::set_panel_open(false);
+        probe::warm_fonts();
+        let mut renderer = probe::renderer();
+        let mut cache = cosmic::iced::runtime::user_interface::Cache::default();
+        for n in 1..=3 {
+            let (frame, next) =
+                probe::frame(|| cosmic::Application::view_window(&monitor, id), &mut renderer, cache);
+            cache = next;
+            println!(
+                "MEASURE monitor frame #{n}: view {:.1} ms, layout {:.1} ms, raster {:.1} ms = {:.1} ms",
+                frame.view, frame.layout, frame.raster, frame.total()
+            );
+            // Only what does not depend on the machine: a frame that takes seconds is a defect.
+            assert!(frame.total() < 5000.0, "the monitor's frame #{n} took {:.0} ms", frame.total());
+        }
     }
 }

@@ -336,7 +336,7 @@ pub const WEATHER_MINS_OPTIONS: [u64; 3] = [15, 30, 60];
 /// Suggested visible process counts.
 pub const PROCS_COUNT_OPTIONS: [usize; 5] = [3, 5, 8, 10, 15];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// The panels, in order.
     pub order: Vec<Panel>,

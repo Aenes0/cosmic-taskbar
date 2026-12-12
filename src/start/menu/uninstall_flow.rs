@@ -73,21 +73,27 @@ impl StartMenu {
     /// Drops the app uninstalled last from the pinned and the launched, if
     /// the apps just read no longer have it.
     pub(super) fn forget_uninstalled(&mut self) {
-        let Some(id) = self.last_uninstalled.take() else {
+        let Some(id) = self.last_uninstalled.clone() else {
             return;
         };
+        // Still listed: the shell's index may not have seen the files go yet (or the uninstall was
+        // cancelled): the next list decides.
+        if self.apps.iter().any(|a| a.id == id) {
+            return;
+        }
+        self.last_uninstalled = None;
         let apps = &self.apps;
         if let Some(pinned) = uninstall_ui::prune(&self.pinned, &id, |i| apps.iter().any(|a| a.id == i)) {
             self.pinned = pinned;
-            save_pinned(&self.pinned);
+            self.save_pinned();
         }
         if !apps.iter().any(|a| a.id == id) {
             self.launched.retain(|(l, _)| *l != id);
             let (groups, gone) = self.groups.forget(&id).emptied();
             self.groups = groups;
             self.pinned = groups::unpin(&self.pinned, &gone);
-            save_groups(&self.groups);
-            save_pinned(&self.pinned);
+            self.prefs.groups(&self.groups);
+            self.save_pinned();
         }
     }
 
@@ -105,8 +111,9 @@ impl StartMenu {
                 // Steam and Wine exit 0 even if the user cancels: the id
                 // is only forgotten once the reread list lacks it.
                 self.last_uninstalled = Some(dialog.id);
-                // The folders' signature misses deep subfolders: force it.
-                self.apps_signature = None;
+                // Read the shell's index again whatever its revision says; it also publishes
+                // (`AppsChanged`) once it has seen the files go.
+                self.apps_rev = None;
                 reload_apps(None)
             }
         }

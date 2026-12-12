@@ -112,7 +112,7 @@ fn card_container<'a>(
                 text_color: Some(component.on.into()),
                 icon_color: Some(component.on.into()),
                 border: iced::Border {
-                    radius: theme.cosmic().radius_l()[0].min(CARD_RADIUS).into(),
+                    radius: theme.cosmic().radius_l()[0].min(crate::shared::design::tokens::RADIUS_TILE).into(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -217,9 +217,9 @@ fn tint([r, g, b]: [u8; 3], dark: bool) -> (iced::Color, iced::Color) {
     };
     let background = iced::Color::from_rgb(r + m, g + m, b + m);
     let foreground = if dark {
-        iced::Color::from_rgb(0.97, 0.97, 0.97)
+        crate::shared::design::tokens::INK_LIGHT
     } else {
-        iced::Color::from_rgb(0.08, 0.08, 0.08)
+        crate::shared::design::tokens::INK_DARK
     };
     (background, foreground)
 }
@@ -236,7 +236,7 @@ fn progress_class(color: [u8; 3]) -> theme::iced::Slider {
                 backgrounds: (Background::Color(foreground), Background::Color(rest)),
                 width: 4.0,
                 border: iced::Border {
-                    radius: 2.0.into(),
+                    radius: crate::shared::design::tokens::RADIUS_INDICATOR.into(),
                     ..Default::default()
                 },
             },
@@ -266,7 +266,7 @@ fn play_class(color: [u8; 3]) -> theme::Button {
         }
         button::Style {
             background: Some(Background::Color(foreground)),
-            border_radius: 20.0.into(),
+            border_radius: crate::shared::design::tokens::RADIUS_PILL_BUTTON.into(),
             text_color: Some(background),
             icon_color: Some(background),
             ..button::Style::new()
@@ -280,8 +280,6 @@ fn play_class(color: [u8; 3]) -> theme::Button {
     }
 }
 
-/// Cards' corners: rounded, never a pill, however round the theme.
-const CARD_RADIUS: f32 = 16.0;
 /// Between the popup's panels.
 pub const PANEL_GAP: f32 = 8.0;
 
@@ -1991,7 +1989,7 @@ impl App {
                     widget::container::Style {
                         background: Some(Background::Color(color)),
                         border: iced::Border {
-                            radius: 4.0.into(),
+                            radius: crate::shared::design::tokens::RADIUS_ROW.into(),
                             ..Default::default()
                         },
                         ..Default::default()

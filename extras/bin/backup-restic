@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Backup diário com restic para o segundo NVMe. Roda pelo timer backup-restic.timer.
+# Uso manual: backup-restic            (backup + limpeza de versões)
+#             backup-restic --so-init  (só cria o repositório)
+set -euo pipefail
+
+export RESTIC_REPOSITORY="/mnt/devdrive/backup-restic"
+export RESTIC_PASSWORD_FILE="$HOME/.config/restic/senha"
+EXCLUDES="$HOME/.config/restic/excludes.txt"
+
+command -v restic >/dev/null || { echo "restic não instalado" >&2; exit 1; }
+[ -r "$RESTIC_PASSWORD_FILE" ] || { echo "falta a senha em $RESTIC_PASSWORD_FILE" >&2; exit 1; }
+[ -r "$EXCLUDES" ] || { echo "falta $EXCLUDES" >&2; exit 1; }
+mountpoint -q /mnt/devdrive || { echo "/mnt/devdrive não está montado" >&2; exit 1; }
+
+if ! restic cat config >/dev/null 2>&1; then
+  echo "Criando o repositório em $RESTIC_REPOSITORY"
+  restic init
+fi
+[ "${1:-}" != "--so-init" ] || exit 0
+
+CANDIDATOS=(
+  /mnt/dados/Repositorios
+  /mnt/dados/Aplicativos
+  /mnt/dados/Documentos
+  /mnt/dados/Imagens
+  "$HOME/Projetos"
+  "$HOME/.gnupg"
+  "$HOME/.ssh"
+  "$HOME/.config"
+  "$HOME/.local/share"
+)
+CAMINHOS=()
+for c in "${CANDIDATOS[@]}"; do
+  if [ -e "$c" ]; then CAMINHOS+=("$c"); else echo "aviso: $c não existe, ignorado"; fi
+done
+
+nice -n 19 ionice -c3 restic backup \
+  --exclude-caches --exclude-file="$EXCLUDES" --tag diario \
+  "${CAMINHOS[@]}"
+
+# Mantém 7 diários e 4 semanais; apaga o resto e libera o espaço.
+nice -n 19 ionice -c3 restic forget --keep-daily 7 --keep-weekly 4 --prune
+
+# Aos domingos confere a integridade lendo uma amostra de 5% dos dados.
+if [ "$(date +%u)" = "7" ]; then
+  nice -n 19 ionice -c3 restic check --read-data-subset=5%
+fi
+echo "Backup concluído: $(date '+%d/%m %H:%M')"

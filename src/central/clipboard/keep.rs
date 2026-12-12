@@ -29,6 +29,21 @@ const META_TYPES: [&str; 7] = [
     "INSERT_SELECTION",
 ];
 
+/// The formats read from a copy: the history's (`TEXT_TYPES`, `image/png`) and
+/// the ones offered again when the source leaves. Nothing else: an app's own
+/// rich formats are lost with it, and not read at all.
+pub const KEPT_TYPES: &[&str] = &[
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "TEXT",
+    "STRING",
+    "image/png",
+    "text/html",
+    "text/uri-list",
+    "x-special/gnome-copied-files",
+];
+
 /// Read from a pipe at a time, at most.
 const CHUNK: usize = 64 * 1024;
 
@@ -45,13 +60,13 @@ pub fn is_secret(types: &[String]) -> bool {
     types.iter().any(|t| t == SECRET_HINT)
 }
 
-/// The formats worth reading: in the order offered, each once, without
-/// X11's meta types nor the marks.
+/// The formats worth reading: the offered ones in `KEPT_TYPES`, in the order
+/// offered, each once, without X11's meta types nor the marks.
 pub fn readable(types: &[String]) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
     for mime in types {
         let skipped = META_TYPES.contains(&mime.as_str()) || mime == HISTORY_MARK || mime == SECRET_HINT;
-        if !skipped && !kept.contains(mime) {
+        if !skipped && KEPT_TYPES.contains(&mime.as_str()) && !kept.contains(mime) {
             kept.push(mime.clone());
         }
     }
@@ -103,8 +118,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
-            per_format: 16 * 1024 * 1024,
-            total: 32 * 1024 * 1024,
+            per_format: 8 * 1024 * 1024,
+            total: 16 * 1024 * 1024,
             idle: Duration::from_secs(2),
         }
     }
@@ -275,6 +290,17 @@ mod tests {
             readable(&t(&["TARGETS", "text/html", "UTF8_STRING", "x-central-history", "SAVE_TARGETS", "text/html"])),
             t(&["text/html", "UTF8_STRING"])
         );
+    }
+
+    #[test]
+    fn only_the_formats_the_history_or_a_re_offer_uses_are_read() {
+        assert_eq!(
+            readable(&t(&["application/x-qt-image", "text/html", "UTF8_STRING", "SAVE_TARGETS"])),
+            t(&["text/html", "UTF8_STRING"])
+        );
+        for mime in TEXT_TYPES {
+            assert!(KEPT_TYPES.contains(&mime), "{mime} is a format the history reads");
+        }
     }
 
     #[test]
@@ -502,10 +528,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_limits() {
+    fn the_limits_are_eight_and_sixteen_megabytes() {
         let limits = Limits::default();
-        assert_eq!(limits.per_format, 16 * 1024 * 1024);
-        assert_eq!(limits.total, 32 * 1024 * 1024);
+        assert_eq!(limits.per_format, 8 * 1024 * 1024);
+        assert_eq!(limits.total, 16 * 1024 * 1024);
         assert_eq!(limits.idle, Duration::from_secs(2));
     }
 }

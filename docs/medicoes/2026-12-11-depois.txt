@@ -1,0 +1,22 @@
+carga: ligada por 600s (32 lacos de CPU, nice -8 na metade; 14607 MiB de memoria). Parar: scripts/carga.sh stop
+medir-latencia: DP-3: previa x100
+medir-latencia: DP-3: menu x100
+medir-latencia: DP-3: iniciar x100
+medir-latencia: DP-3: clique x100
+medir-latencia: DP-1: previa x100
+medir-latencia: DP-1: menu x100
+medir-latencia: DP-1: iniciar x100
+medir-latencia: DP-1: clique x100
+medir-latencia: HDMI-A-1: previa x100
+medir-latencia: HDMI-A-1: menu x100
+medir-latencia: HDMI-A-1: iniciar x100
+medir-latencia: HDMI-A-1: clique x100
+previa n=0 p95_ms=-
+menu n=49 p95_ms=61
+iniciar n=32 p95_ms=291
+clique n=96 p95_ms=156
+perdidos=0
+metas não atingidas: previa, iniciar, clique
+rc=1
+carga-cpu: inactive
+carga-mem: inactive

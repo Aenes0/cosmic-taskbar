@@ -15,6 +15,8 @@ use cosmic::cctk::wayland_client::protocol::wl_shm;
 use cosmic::cctk::wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 
 use super::shrink::{pick_format, shrink};
+use crate::shell::supervisor::contain;
+
 use super::{CaptureData, CaptureHost, FrameData, Session, SessionData, TIMEOUT, should_release};
 
 /// Largest capture buffer accepted, in bytes.
@@ -71,16 +73,20 @@ pub fn submit<H, I, R>(
     }
 }
 
-/// Serves jobs in order until the channel closes; each gets one answer.
+/// Serves jobs in order until the channel closes; each gets one answer. A panic in `work` is that
+/// job's `None` (logged): the loop goes on with the next one.
 pub fn worker_loop<H, I, R>(
     rx: Receiver<Job<H, I>>,
-    gate: impl Fn() -> bool,
+    gate: impl Fn(&I) -> bool,
     mut work: impl FnMut(&H) -> Option<R>,
     done: impl Fn(I, Option<R>),
 ) {
     for Job { id, handle } in rx {
         let res = match handle {
-            Some(h) if gate() => work(&h),
+            Some(h) if gate(&id) => contain(|| work(&h)).unwrap_or_else(|why| {
+                tracing::warn!("a window capture panicked, no thumbnail for it: {why}");
+                None
+            }),
             _ => None,
         };
         done(id, res);
@@ -98,7 +104,7 @@ fn new_memfd() -> Option<OwnedFd> {
 pub fn start_worker<D: CaptureHost, I: Send + 'static>(
     data: CaptureData<D>,
     max: u32,
-    gate: impl Fn() -> bool + Send + 'static,
+    gate: impl Fn(&I) -> bool + Send + 'static,
     done: impl Fn(I, Option<image::RgbaImage>) + Send + Sync + 'static,
 ) -> CaptureWorker<I> {
     let done: Done<I> = Arc::new(done);
@@ -248,4 +254,70 @@ pub fn recycle_fd<T>(
         std::mem::forget(old);
     }
     *slot = fresh();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_for_a_window_no_longer_wanted_is_answered_none_without_work() {
+        let (tx, rx) = channel();
+        for id in 1u32..=3 {
+            let _ = tx.send(Job {
+                id,
+                handle: Some(id * 10),
+            });
+        }
+        drop(tx);
+        let ran = std::cell::RefCell::new(Vec::new());
+        let out = std::cell::RefCell::new(Vec::new());
+        worker_loop(
+            rx,
+            |id: &u32| *id != 2,
+            |h: &u32| {
+                ran.borrow_mut().push(*h / 10);
+                Some(*h)
+            },
+            |id, res| out.borrow_mut().push((id, res)),
+        );
+        assert_eq!(ran.into_inner(), vec![1, 3]);
+        assert_eq!(
+            out.into_inner(),
+            vec![(1, Some(10)), (2, None), (3, Some(30))]
+        );
+    }
+
+    #[test]
+    fn a_panic_in_one_capture_answers_none_for_it_and_the_loop_serves_the_next() {
+        assert!(crate::shell::supervisor::survives_with_hook(
+            "shared::capture::worker::tests::a_panic_in_one_capture_answers_none_for_it_and_the_loop_serves_the_next",
+            || {
+                let (tx, rx) = channel();
+                for id in 1u32..=3 {
+                    let _ = tx.send(Job {
+                        id,
+                        handle: Some(id * 10),
+                    });
+                }
+                drop(tx);
+                let out = std::cell::RefCell::new(Vec::new());
+                worker_loop(
+                    rx,
+                    |_: &u32| true,
+                    |h: &u32| {
+                        if *h == 10 {
+                            panic!("capture blew up");
+                        }
+                        Some(*h)
+                    },
+                    |id, res| out.borrow_mut().push((id, res)),
+                );
+                assert_eq!(
+                    out.into_inner(),
+                    vec![(1, None), (2, Some(20)), (3, Some(30))]
+                );
+            },
+        ));
+    }
 }

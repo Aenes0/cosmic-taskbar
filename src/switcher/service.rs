@@ -3,7 +3,6 @@
 //! Isolated D-Bus service (`io.github.Aenes0.CosmicSwitcher`) and systemd
 //! sd_notify / watchdog support for the window switcher.
 
-use std::os::unix::net::UnixDatagram;
 use std::time::Duration;
 
 use cosmic::iced::{
@@ -12,10 +11,10 @@ use cosmic::iced::{
     stream,
 };
 
+use crate::shell::proto::SwitcherAction;
+
 pub const BUS_NAME: &str = "io.github.Aenes0.CosmicSwitcher";
 pub const BUS_PATH: &str = "/io/github/Aenes0/CosmicSwitcher";
-
-const CLI_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Events arriving from the session D-Bus service.
 #[derive(Clone, Debug)]
@@ -100,7 +99,15 @@ pub fn under_unit() -> bool {
 }
 
 /// Serves `io.github.Aenes0.CosmicSwitcher` on the session D-Bus.
-pub fn subscription() -> Subscription<DbusEvent> {
+///
+/// Hosted by the shell, the interface is served on the shell's one session connection
+/// (`shell::dbus::serve`, so the `busctl` shortcuts keep working until the shell's socket takes
+/// them over): no `Ready` (the shell tells systemd), no `Quit`, and failing to serve is only
+/// logged.
+pub fn subscription(in_shell: bool) -> Subscription<DbusEvent> {
+    if in_shell {
+        return hosted_subscription();
+    }
     struct SwitcherBus;
     Subscription::run_with(std::any::TypeId::of::<SwitcherBus>(), |_| {
         stream::channel(16, |mut output: mpsc::Sender<DbusEvent>| async move {
@@ -154,6 +161,23 @@ pub fn subscription() -> Subscription<DbusEvent> {
     })
 }
 
+/// The service as a part of the shell.
+fn hosted_subscription() -> Subscription<DbusEvent> {
+    struct HostedSwitcherBus;
+    Subscription::run_with(std::any::TypeId::of::<HostedSwitcherBus>(), |_| {
+        stream::channel(16, |output: mpsc::Sender<DbusEvent>| async move {
+            if let Err(err) =
+                crate::shell::dbus::serve(BUS_NAME, BUS_PATH, Service(output.clone())).await
+            {
+                tracing::error!("cannot serve {BUS_NAME} on D-Bus: {err}");
+            }
+            // The service lives as long as the shell does; the sender stays with it.
+            let _output = output;
+            std::future::pending::<()>().await;
+        })
+    })
+}
+
 /// Optional CLI action when invoking `cosmic-taskbar switcher --show ...`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliAction {
@@ -203,117 +227,39 @@ pub fn parse_cli_action(args: &[String]) -> Option<CliAction> {
     }
 }
 
-/// Calls the D-Bus service (using D-Bus activation if installed) for a CLI action.
-/// Returns `true` if a CLI action was handled and the process should exit.
-pub fn forward_cli(args: &[String]) -> bool {
-    let Some(action) = parse_cli_action(args) else {
-        return false;
-    };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return true;
-    };
-    runtime.block_on(async move {
-        let conn = match zbus::connection::Builder::session()
-            .map(|b| b.method_timeout(CLI_TIMEOUT))
-        {
-            Ok(builder) => match builder.build().await {
-                Ok(c) => c,
-                Err(err) => {
-                    tracing::error!("cannot connect to session D-Bus: {err}");
-                    return;
-                }
-            },
-            Err(err) => {
-                tracing::error!("cannot build session D-Bus client: {err}");
-                return;
-            }
-        };
-        let res = match action {
-            CliAction::ShowSwitcher { reverse, output } => {
-                conn.call_method(
-                    Some(BUS_NAME),
-                    BUS_PATH,
-                    Some(BUS_NAME),
-                    "ShowSwitcherOn",
-                    &(reverse, output),
-                )
-                .await
-            }
-            CliAction::ShowOverview { output } => {
-                conn.call_method(
-                    Some(BUS_NAME),
-                    BUS_PATH,
-                    Some(BUS_NAME),
-                    "ShowOverviewOn",
-                    &(output,),
-                )
-                .await
-            }
-            CliAction::Hide => {
-                conn.call_method(Some(BUS_NAME), BUS_PATH, Some(BUS_NAME), "Hide", &())
-                    .await
-            }
-        };
-        if let Err(err) = res {
-            tracing::warn!("failed to call {BUS_NAME}: {err}");
-        }
-    });
-    true
+/// What the command line asks, as the shell's socket asks it.
+pub fn as_action(cli: &CliAction) -> SwitcherAction {
+    match cli {
+        CliAction::ShowSwitcher { reverse, output } => SwitcherAction::Show {
+            reverse: *reverse,
+            output: output.clone(),
+        },
+        CliAction::ShowOverview { output } => SwitcherAction::Overview {
+            output: output.clone(),
+        },
+        CliAction::Hide => SwitcherAction::Hide,
+    }
 }
 
 /// Notify systemd that the switcher daemon is ready on D-Bus.
 pub fn sd_ready() {
-    sd_notify("READY=1");
+    crate::shared::sd_notify::ready();
 }
 
 /// Notify systemd watchdog that the UI loop is alive.
 pub fn sd_beat() {
-    sd_notify("WATCHDOG=1");
+    crate::shared::sd_notify::beat();
 }
 
 /// Half the configured `WATCHDOG_USEC`, when systemd monitors this PID.
 pub fn watchdog_period() -> Option<Duration> {
-    let usec = std::env::var("WATCHDOG_USEC").ok();
-    let pid = std::env::var("WATCHDOG_PID").ok();
-    watchdog_period_of(usec.as_deref(), pid.as_deref(), std::process::id())
-}
-
-fn watchdog_period_of(usec: Option<&str>, pid: Option<&str>, own: u32) -> Option<Duration> {
-    let usec: u64 = usec?.trim().parse().ok().filter(|u| *u > 0)?;
-    if let Some(pid) = pid
-        && pid.trim().parse::<u32>().ok() != Some(own)
-    {
-        return None;
-    }
-    Some(Duration::from_micros(usec / 2))
-}
-
-fn sd_notify(state: &str) {
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
-        return;
-    };
-    let sent = UnixDatagram::unbound().and_then(|socket| {
-        let bytes = path.as_encoded_bytes();
-        let address = match bytes.strip_prefix(b"@") {
-            Some(name) => {
-                use std::os::linux::net::SocketAddrExt;
-                std::os::unix::net::SocketAddr::from_abstract_name(name)?
-            }
-            None => std::os::unix::net::SocketAddr::from_pathname(&path)?,
-        };
-        socket.send_to_addr(state.as_bytes(), &address)
-    });
-    if let Err(err) = sent {
-        tracing::warn!("sd_notify({state}) failed: {err}");
-    }
+    crate::shared::sd_notify::period()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::sd_notify::period_of as watchdog_period_of;
 
     #[test]
     fn unit_replaces_manual_and_manual_allows_replacement() {
@@ -373,5 +319,26 @@ mod tests {
             })
         );
         assert_eq!(parse_cli_action(&s(&["--hide"])), Some(CliAction::Hide));
+    }
+
+    #[test]
+    fn the_command_line_and_the_socket_ask_the_same_thing() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let ask = |args: &[&str]| {
+            as_action(&parse_cli_action(&s(args)).expect("the flags ask for something"))
+        };
+        assert_eq!(
+            ask(&["--show", "--output", "DP-1"]),
+            SwitcherAction::Show { reverse: false, output: "DP-1".into() }
+        );
+        assert_eq!(
+            ask(&["--reverse", "--output", "HDMI-A-1"]),
+            SwitcherAction::Show { reverse: true, output: "HDMI-A-1".into() }
+        );
+        assert_eq!(
+            ask(&["--overview", "--output", "DP-2"]),
+            SwitcherAction::Overview { output: "DP-2".into() }
+        );
+        assert_eq!(ask(&["--hide"]), SwitcherAction::Hide);
     }
 }

@@ -1,6 +1,8 @@
-use super::events::{accepts_size, window_event};
+use super::events::accepts_size;
+use crate::shell::surfaces::Input;
 use super::preview::Event;
 use super::*;
+use crate::shell::part::Timer;
 
 impl cosmic::Application for StartMenu {
     type Message = Message;
@@ -14,75 +16,7 @@ impl cosmic::Application for StartMenu {
         // No frosted glass: libcosmic would blur what is behind the whole
         // surface, the screen all over, not just the menu.
         core.set_auto_blur(Default::default());
-        pointer_stats::init_from_env();
-        let (menu_pref, persist_size) = resize::initial_pref(
-            std::env::var("COSMIC_START_MENU_SIZE").ok().as_deref(),
-            config().and_then(|c| c.get::<(u32, u32)>("menu_size").ok()),
-        );
-        let first = resize::effective(menu_pref, resize::limits(0.0, 0.0));
-        let mut menu = Self {
-            core,
-            surface: None,
-            shown_at: Instant::now(),
-            room: 0.0,
-            room_width: 0.0,
-            metrics: metrics::metrics(first.width, first.height),
-            menu_anchor: None,
-            open_offset: 0,
-            open_active: None,
-            open_groups: Vec::new(),
-            drag: drag::Drag::Idle,
-            drag_fresh: false,
-            drag_targets: Vec::new(),
-            drag_gen: 0,
-            group_edit: None,
-            hidden_at: Instant::now() - Duration::from_secs(1),
-            anim: crate::start::anim::Spring::new(0.0),
-            anim_last: None,
-            closing: false,
-            ready: false,
-            recents_seen: false,
-            apps_signature: None,
-            apps: Arc::default(),
-            recents: Vec::new(),
-            window_icons: Default::default(),
-            file_icons: Default::default(),
-            generic_icon: named_icon(&["application-default", "application-x-executable"]),
-            generic_file_icon: named_icon(&["text-x-generic", "application-octet-stream"]),
-            launched: config().and_then(|c| c.get("launched").ok()).unwrap_or_default(),
-            windows: Vec::new(),
-            windows_tx: None,
-            thumbs: HashMap::new(),
-            preview_hot: None,
-            hover: preview::Hover::default(),
-            capturing: HashSet::new(),
-            preview_pending: Self::preview_request(),
-            pinned: load_pinned(),
-            groups: load_groups(),
-            pinned_expanded: false,
-            all_view: match config().and_then(|c| c.get::<u8>("all_view").ok()) {
-                Some(1) => AllView::Grid,
-                Some(2) => AllView::List,
-                _ => AllView::Category,
-            },
-            query: String::new(),
-            selected: 0,
-            page: Page::Home,
-            menu: None,
-            uninstall: None,
-            last_uninstalled: None,
-            preview_uninstall: None,
-            user: user_name(),
-            avatar: avatar(),
-            on_top: panel_on_top(),
-            menu_pref,
-            pref_before: None,
-            resize: resize::Resize::Idle,
-            persist_size,
-            tools: false,
-            last_was_tools: false,
-            power_open: false,
-        };
+        let mut menu = Self::build(core, false);
         let show = if tools { menu.show_tools() } else { menu.show() };
         // COSMIC_START_PREVIEW=recommended, power, user, tools-power or a category's
         // number opens there; any other text searches it: to see them
@@ -144,23 +78,17 @@ impl cosmic::Application for StartMenu {
                     self.tools = false;
                     self.power_open = false;
                     self.ready = !self.apps.is_empty();
-                    let apps = reload_apps(self.apps_signature);
+                    let apps = reload_apps(self.apps_rev);
                     let recents = Task::perform(
                         async { tokio::task::spawn_blocking(load_recents).await.unwrap_or_default() },
                         |recents| cosmic::action::app(Message::Recents(recents)),
                     );
                     WINDOWS_SHOWN.store(true, Ordering::Relaxed);
-                    if let Some(tx) = &self.windows_tx {
-                        _ = tx.send(Command::Refresh);
-                    }
-                    return Task::batch([apps, recents, text_input::focus(SEARCH.clone())]);
+                    self.sync_pinned();
+                    let windows = self.refresh_windows();
+                    return Task::batch([apps, windows, recents, text_input::focus(SEARCH.clone())]);
                 }
-                let since_close = if self.last_was_tools {
-                    CLICK_THAT_CLOSED
-                } else {
-                    self.hidden_at.elapsed()
-                };
-                match toggle_action(self.surface.is_some(), self.closing, since_close) {
+                match self.toggle_decision() {
                     ToggleAction::Hide => return self.hide(),
                     ToggleAction::Show => return self.show(),
                     ToggleAction::Reopen => {
@@ -198,6 +126,11 @@ impl cosmic::Application for StartMenu {
                     self.tools = false;
                     return text_input::focus(SEARCH.clone());
                 }
+                // The desktop is shown by the shell's window service, not by a program of its own.
+                if matches!(tool, crate::start::tools::Tool::ShowDesktop) {
+                    shell_feed::window_command(crate::shell::windows::Cmd::MinimizeAll);
+                    return self.hide();
+                }
                 tool.run();
                 return self.hide();
             }
@@ -209,6 +142,11 @@ impl cosmic::Application for StartMenu {
                 // The polkit dialog takes the keyboard: it is not leaving.
                 if self.uninstall_running() {
                     return Task::none();
+                }
+                // In the shell the machine decides: at once once settled, at the end of the
+                // settling if no `Focused` came by then.
+                if self.in_shell {
+                    return self.drive(Input::Unfocused(Instant::now()));
                 }
                 if self.shown_at.elapsed() > crate::shared::tokens::FOCUS_SETTLING {
                     return self.hide();
@@ -247,8 +185,25 @@ impl cosmic::Application for StartMenu {
             }
             Message::Focus => return text_input::focus(SEARCH.clone()),
             Message::Focused(id) => {
-                if accepts_size(self.surface, id) && !self.tools {
-                    return text_input::focus(focus_id(self.group_edit.is_some()));
+                if accepts_size(self.surface, id) {
+                    let focused = self.drive(Input::Focused(Instant::now()));
+                    if !self.tools {
+                        return Task::batch([focused, text_input::focus(focus_id(self.group_edit.is_some()))]);
+                    }
+                    return focused;
+                }
+            }
+            // The compositor has the surface: only now does it count as open.
+            Message::Opened(id) => {
+                if accepts_size(self.surface, id) {
+                    return self.drive(Input::Mapped(Instant::now()));
+                }
+            }
+            Message::SurfaceTick => return self.drive(Input::Tick(Instant::now())),
+            // Keys of every window reach every part: only this menu's own surface counts.
+            Message::On(id, message) => {
+                if accepts_size(self.surface, id) {
+                    return cosmic::Application::update(self, *message);
                 }
             }
             Message::GroupName(id, text) => self.group_edit = Some((id, text)),
@@ -296,8 +251,8 @@ impl cosmic::Application for StartMenu {
                     super::trim::schedule();
                 }
             }
-            Message::Apps(signature, apps) => {
-                self.apps_signature = Some(signature);
+            Message::Apps(rev, apps) => {
+                self.apps_rev = Some(rev);
                 if !self.drag.is_idle() {
                     // The targets point at the old list.
                     self.cancel_drag();
@@ -326,18 +281,12 @@ impl cosmic::Application for StartMenu {
                 self.try_ready();
                 return self.remeasure();
             }
-            Message::Windows(windows) => {
-                self.set_windows(windows);
-                self.refill_window_icons();
-                self.prune_thumbs();
-                return Task::batch([self.remeasure(), self.preview(Event::Relayout), self.preview_env()]);
-            }
+            Message::PinnedChanged(list) => self.pinned_from_shell(list),
+            Message::AppsChanged => return reload_apps(self.apps_rev),
             Message::OpenPage(forward) => {
                 self.preview_close();
                 self.open_page(forward);
             }
-            Message::WindowsReady(tx) => self.windows_tx = Some(tx),
-            Message::Thumb(id, handle) => self.preview_thumb(id, handle),
             Message::Preview(ev) => return self.preview(ev),
             Message::PreviewMouse(id, ev) if accepts_size(self.surface, id) => return self.preview(ev),
             Message::PreviewMouse(..) => {}
@@ -385,9 +334,7 @@ impl cosmic::Application for StartMenu {
                     AllView::Grid => AllView::List,
                     AllView::List => AllView::Category,
                 };
-                if let Some(config) = config() {
-                    _ = config.set("all_view", self.all_view as u8);
-                }
+                self.prefs.all_view(self.all_view as u8);
             }
             Message::Launch(id) => {
                 if let Some(i) = self.apps.iter().position(|a| a.id == id) {
@@ -404,9 +351,7 @@ impl cosmic::Application for StartMenu {
             Message::CloseWindows(ids) => self.close_windows(ids),
             Message::CloseWindow(id) => {
                 self.close_menu();
-                if let Some(tx) = &self.windows_tx {
-                    _ = tx.send(Command::Close(id));
-                }
+                shell_feed::window_command(crate::shell::windows::Cmd::Close(id));
             }
             Message::OpenFile(path) => {
                 spawn("xdg-open", &[&path]);
@@ -487,7 +432,7 @@ impl cosmic::Application for StartMenu {
                 } else {
                     self.pinned.push(id);
                 }
-                save_pinned(&self.pinned);
+                self.save_pinned();
                 self.close_menu();
             }
             Message::Spawn(program, args) => {
@@ -506,21 +451,13 @@ impl cosmic::Application for StartMenu {
                 return self.hide();
             }
             Message::CopyText(value) => {
-                std::thread::spawn(move || {
-                    use std::io::Write;
-                    if let Ok(mut child) = std::process::Command::new("wl-copy")
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(value.as_bytes());
-                        }
-                        let _ = child.wait();
-                    }
+                // The text is an argument (after `--`, so that none is read as an option): the
+                // launcher has no stdin to give. Off the UI thread, as it was.
+                let copy = Task::future(async move {
+                    crate::shared::spawn::command("wl-copy", &["--".to_owned(), value]);
+                    cosmic::action::app(Message::Nothing)
                 });
-                return self.hide();
+                return Task::batch([self.hide(), copy]);
             }
             Message::Nothing => {}
             Message::PreviewHot(id) => self.preview_hot = id,
@@ -529,9 +466,11 @@ impl cosmic::Application for StartMenu {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let timers = self.timers();
         Subscription::batch([
             dbus_service(),
-            windows_subscription(),
+            // The shell's pins and apps while the menu shows; the windows are pushed by the shell.
+            if self.surface.is_some() { shell_feed::feed_subscription() } else { Subscription::none() },
             self.resize_subscription(),
             if self.drag.is_idle() {
                 Subscription::none()
@@ -548,18 +487,26 @@ impl cosmic::Application for StartMenu {
                     _ => None,
                 })
             },
-            if self.drag.dwelling() {
-                cosmic::iced::time::every(Duration::from_millis(100)).map(|_| Message::DragTick)
+            if timers.contains(&Timer::Animation) {
+                // The period follows the state: a frame of the slide, or the drag's dwell check.
+                Subscription::batch([
+                    if self.animating() {
+                        cosmic::iced::time::every(Duration::from_millis(8)).map(|_| Message::AnimTick)
+                    } else {
+                        Subscription::none()
+                    },
+                    if self.drag.dwelling() {
+                        cosmic::iced::time::every(Duration::from_millis(100)).map(|_| Message::DragTick)
+                    } else {
+                        Subscription::none()
+                    },
+                ])
             } else {
                 Subscription::none()
             },
-            if self.surface.is_some() && (self.closing || (self.ready && !self.anim.settled(1.0))) {
-                cosmic::iced::time::every(Duration::from_millis(8)).map(|_| Message::AnimTick)
-            } else {
-                Subscription::none()
-            },
-            event::listen_with(window_event),
-            self.preview_subscription(),
+            event::listen_with(super::hosted::keys_with_their_window),
+            event::listen_with(super::hosted::opened),
+            self.preview_subscription(&timers),
         ])
     }
 
@@ -679,7 +626,7 @@ impl cosmic::Application for StartMenu {
             backdrop
         };
         let mut root: Vec<Element<'_, Message>> = vec![backdrop.into(), placed.into(), self.resize_handles(id)];
-        root.extend(self.preview_layer(p));
+        root.extend(self.preview_layer());
         if let Some((target, anchor)) = self.anchored() {
             root.push(self.anchored_popup(target, anchor, p));
         }
@@ -697,6 +644,30 @@ impl cosmic::Application for StartMenu {
     }
 }
 
+impl StartMenu {
+    /// The periodic wake-ups the menu needs right now; `subscription()` builds its time
+    /// subscriptions from this list and from nothing else. None without a surface.
+    pub fn timers(&self) -> Vec<Timer> {
+        if self.surface.is_none() {
+            return Vec::new();
+        }
+        let mut timers = Vec::with_capacity(2);
+        // The slide in or out, or a drag pausing over a target: both are frames of the surface.
+        if self.animating() || self.drag.dwelling() {
+            timers.push(Timer::Animation);
+        }
+        if self.hover.is_shown() {
+            timers.push(Timer::PreviewRefresh);
+        }
+        timers
+    }
+
+    /// Whether the surface is sliding in or out.
+    fn animating(&self) -> bool {
+        self.closing || (self.ready && !self.anim.settled(1.0))
+    }
+}
+
 /// How long after a close started a Toggle still counts as the click that
 /// closed it: pressing the Start button takes the keyboard from the open menu
 /// (which closes it) and then, by D-Bus, asks to toggle.
@@ -710,6 +681,18 @@ enum ToggleAction {
     Reopen,
     /// The click that closed it, arriving after the fact.
     Ignore,
+}
+
+impl StartMenu {
+    /// What a Toggle does to the menu as it is now.
+    fn toggle_decision(&self) -> ToggleAction {
+        let since_close = if self.last_was_tools {
+            CLICK_THAT_CLOSED
+        } else {
+            self.hidden_at.elapsed()
+        };
+        toggle_action(self.surface.is_some(), self.closing, since_close)
+    }
 }
 
 /// What a Toggle does, given whether the menu is open, whether it is sliding
@@ -755,7 +738,7 @@ mod toggle_tests {
 }
 
 /// How long the menu waits for its content before it shows anyway.
-const CONTENT_WAIT: Duration = Duration::from_millis(300);
+pub(super) const CONTENT_WAIT: Duration = Duration::from_millis(300);
 
 /// Whether the menu may start to show: the recent files have come and the
 /// apps are there (their icons come with them), or it has waited long enough.
@@ -779,5 +762,91 @@ mod ready_tests {
     fn it_does_not_wait_for_ever() {
         assert!(content_ready(false, false, CONTENT_WAIT));
         assert!(content_ready(false, true, Duration::from_secs(2)));
+    }
+}
+
+/// What the shell's machine closing the menu's surface leaves behind: the next Super must open.
+#[cfg(test)]
+mod after_a_machine_close_tests {
+    use super::*;
+    use crate::shell::surfaces::{Kind, START_CONFIRM};
+
+    /// A hosted menu with a surface it has just asked for (as `show` does), and a runtime for the
+    /// machine's timers.
+    fn asked(kind: Kind) -> (StartMenu, window::Id) {
+        let mut menu = StartMenu::hosted(app::Core::default());
+        let id = window::Id::unique();
+        menu.surface = Some(id);
+        menu.tools = kind == Kind::Tools;
+        let _ = menu.opened(kind);
+        (menu, id)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    // The compositor never mapped it: the machine drops it after the confirmation wait, which is
+    // the menu closing itself, not a click that closed it. Whoever presses Super again right after
+    // (nothing showed) must get the menu, not the "click that closed it" guard.
+    #[test]
+    fn the_next_toggle_opens_after_the_machine_dropped_an_unmapped_surface() {
+        let runtime = runtime();
+        let _in_runtime = runtime.enter();
+        for kind in [Kind::Start, Kind::Tools] {
+            let (mut menu, _) = asked(kind);
+            let _ = menu.drive(Input::Tick(
+                Instant::now() + START_CONFIRM + Duration::from_millis(1),
+            ));
+            assert!(
+                menu.surface.is_none(),
+                "{kind:?}: the machine's Close hides the menu"
+            );
+            assert!(menu.surfaces.shown().is_none(), "{kind:?}");
+            assert_eq!(menu.toggle_decision(), ToggleAction::Show, "{kind:?}");
+        }
+    }
+
+    // The guard is for the click on the Start button that took the keyboard (a real close).
+    #[test]
+    fn a_focus_loss_close_still_swallows_the_click_that_caused_it() {
+        let runtime = runtime();
+        let _in_runtime = runtime.enter();
+        let (mut menu, _) = asked(Kind::Start);
+        let now = Instant::now();
+        let _ = menu.drive(Input::Mapped(now));
+        let _ = menu.drive(Input::Unfocused(now + Duration::from_millis(300)));
+        assert!(menu.surface.is_none(), "the focus loss closes the menu");
+        assert_eq!(menu.toggle_decision(), ToggleAction::Ignore);
+    }
+
+    // The `Opened` of a surface already dropped finds no surface of that id: it must neither map
+    // the next surface (which would never be dropped if it fails to map) nor do anything at all.
+    #[test]
+    fn a_late_opened_of_a_dropped_surface_is_ignored() {
+        let runtime = runtime();
+        let _in_runtime = runtime.enter();
+        let (mut menu, old) = asked(Kind::Start);
+        let _ = menu.drive(Input::Tick(
+            Instant::now() + START_CONFIRM + Duration::from_millis(1),
+        ));
+        assert!(menu.surface.is_none());
+        let _ = cosmic::Application::update(&mut menu, Message::Opened(old));
+        assert!(!menu.surfaces.mapped(), "nothing to map");
+
+        // The next Super: a new surface, another id. The old one's late `Opened` is not its own.
+        let new = window::Id::unique();
+        menu.surface = Some(new);
+        let _ = menu.opened(Kind::Start);
+        let _ = cosmic::Application::update(&mut menu, Message::Opened(old));
+        assert!(
+            !menu.surfaces.mapped(),
+            "an old surface's Opened must not map the new one"
+        );
+        let _ = cosmic::Application::update(&mut menu, Message::Opened(new));
+        assert!(menu.surfaces.mapped());
     }
 }
